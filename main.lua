@@ -27,6 +27,7 @@ local ok, err = xpcall(function()
         resources = require(common.ResourceManager),
         placementHandler = require(common.PlacementHandler)
     }
+    assert(ctx.capital.selfTest(),"capital identity regression")
     ctx.combat.configure(ctx.ability,ctx.resources)
     ctx.forecast = load("forecast").new(ctx)
     ctx.strategy = load("strategy")
@@ -171,6 +172,12 @@ local ok, err = xpcall(function()
                                     if detail.attempt then
                                         if detail.attemptCPU then print(string.format("[Strateg] attempt CPU %.2fs | wall %.2fs | yields %d",detail.attemptCPU,detail.attemptWall,detail.attemptYields)) end
                                         if detail.time then print(string.format("[Strateg] game %.1fs | towers %d | tier5 %d",detail.time,detail.towers or 0,detail.maxed or 0)) end
+                                        if detail.levels then
+                                            local parts={}
+                                            for level,n in pairs(detail.levels) do parts[#parts+1]=level.."="..n end
+                                            table.sort(parts)
+                                            print("[Strateg] portfolio | "..tostring(detail.allocator).." | detectors "..tostring(detail.detectors or 0).." | "..table.concat(parts,", "))
+                                        end
                                         local leak=detail.lastLeak
                                         print(string.format("[Strateg] attempt %d | end wave %d | reused %d | boss HP %.1f | last leak %s %.1f",detail.attempt,detail.wave,detail.reusedWaves or 0,detail.bossHP or 0,leak and tostring(leak.type) or "-",leak and leak.hp or 0))
                                     end

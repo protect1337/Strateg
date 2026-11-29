@@ -1,4 +1,4 @@
-local m={version="adaptive-v35"}
+local m={version="adaptive-v36"}
 
 function m.new(c,routes,los,spots,initSlice)
     local x={}
@@ -207,15 +207,21 @@ function m.new(c,routes,los,spots,initSlice)
     -- Diverse, map-independent allocation policies. Parameters are not plans.
     -- The first configurations came from the offline mathematical experiment.
     local roots={
-        {8,0.29,2.48,4,0.33,5,0,2,0.18,0.63,0.58,2.10,1.42},
-        {2,-0.045,0.21,12,1.03,999,1,1.25,0.35,0.69,0.39,1.57,1.06},
-        {6,0.42,0.67,12,0.71,12,0,0.75,0.08,0.50,0.20,2.42,1.28},
-        {4,0.31,0.30,6,0.75,999,1,1.25,0.08,0.47,0.44,1.22,1.58},
-        {4,0.43,0.24,9,0.08,0,1,0.75,0.18,0.62,0.13,1.79,1.20},
-        {7,0.14,0.41,12,0.92,25,1,2,0.35,0.84,0.38,1.59,1.45},
+        {2,-0.045381,0.21177,12,1.0347,999,1,1.25,0.35,0.68736,0.39224,1.5651,1.0552},
+        {8,0.29014,2.4831,4,0.3258,5,0,2,0.18,0.62508,0.5772,2.1042,1.4231},
+        {6,0.41764,0.67055,12,0.71011,12,0,0.75,0.08,0.50302,0.20467,2.4211,1.2814},
+        {4,0.30683,0.29515,6,0.75489,999,1,1.25,0.08,0.47472,0.44457,1.224,1.5762},
+        {7,0.49614,0.45966,6,0.73727,25,0,3,0.18,0.65371,0.31355,2.0686,1.1785},
+        {4,0.43438,0.2413,9,0.07886,0,1,0.75,0.18,0.62486,0.1291,1.7863,1.1967},
+        {7,0.1379,0.41121,12,0.92088,25,1,2,0.35,0.8443,0.3761,1.5864,1.4507},
+        {7,0.25334,0.60177,4,0.16141,999,0,1.25,0.18,0.55859,0.95739,2.2523,1.2246},
+        {8,0.41093,0.33535,6,0.8851,0,1,1.25,0.18,0.37498,0.49419,2.2141,1.1532},
+        {5,0.0083027,0.91601,12,1.2084,5,1,2,0.35,0.48074,0.27008,2.1745,1.2086},
+        {8,0.16433,0.50491,4,0.37983,12,1,0.75,0.18,0.19549,1.4327,2.4552,1.1267},
+        {2,0.28972,0.8245,4,0.9732,999,1,3,0.18,0.10163,0.16948,1.7008,1.5243},
     }
     local function vectorPolicy(a,i)
-        return {allocator=6,vectorMode=true,grenades=true,capitalHorizon=75,lookAhead=a[1],priceExponent=a[2],timeWeight=a[3],reserve=a[4],liveWeight=a[5],fast=a[6]<999,skipDelay=a[6],commitChain=a[7]==1,investInterval=a[8],skipResidual=a[9],hpExponent=a[10],saturation=a[11],saturationPower=a[12],portfolioWait=a[13],vectorQuery=i%7==0 and 2 or 0,querySearch=false,earlySkip=false}
+        return {allocator=6,vectorMode=true,grenades=true,capitalHorizon=75,lookAhead=a[1],priceExponent=a[2],timeWeight=a[3],reserve=a[4],liveWeight=a[5],fast=a[6]<999,skipDelay=a[6],commitChain=a[7]==1,investInterval=a[8],skipResidual=a[9],hpExponent=a[10],saturation=a[11],saturationPower=a[12],portfolioWait=a[13],vectorQuery=0,siteBias=1,emergencySpend=i%4==0,querySearch=false,earlySkip=false}
     end
     local vectorRoots={}
     for i,a in ipairs(roots) do vectorRoots[#vectorRoots+1]=vectorPolicy(a,i) end
@@ -300,6 +306,7 @@ function m.new(c,routes,los,spots,initSlice)
         end
         local function add(e,d)
             local a=table.clone(e)
+            a.capitalKey=c.capital.signature(e)
             serial+=1
             a.id=serial
             a.dist=math.clamp(d or 0,0,r.length)
@@ -1315,9 +1322,15 @@ function m.new(c,routes,los,spots,initSlice)
             if wi<=5 then z.earlyLoss+=delta end
             local remainingHP=0
             for _,e in ipairs(z.enemies) do remainingHP+=e.hp+(e.shield or 0) end
-            local maxed=0
-            for _,t in ipairs(z.towers) do if math.max(t.st.path1,t.st.path2)==5 then maxed+=1 end end
-            z.history[#z.history+1]={wave=wi,coverageBudget=z.coverageWave==wi and z.coverageBudget or nil,grenadeCasts=(z.grenadeCount or 0)-grenadeBefore,skipped=skipped,maxed=maxed,loss=delta,lives=z.lives,cash=z.cash,towers=#z.towers,time=z.time-start,remaining=#z.enemies,remainingHP=remainingHP,income=z.income,spent=z.spent,bonuses=z.bonuses,hpDamage=hpDamage,shieldDamage=shieldDamage,paidDamage=paidDamage,sludgeHits=sludgeHits}
+            local maxed,detectors=0,0
+            local levels={}
+            for _,t in ipairs(z.towers) do
+                if math.max(t.st.path1,t.st.path2)==5 then maxed+=1 end
+                if t.st.stealthDetection then detectors+=1 end
+                local k=tostring(t.st.path1).."-"..tostring(t.st.path2)
+                levels[k]=(levels[k] or 0)+1
+            end
+            z.history[#z.history+1]={wave=wi,coverageBudget=z.coverageWave==wi and z.coverageBudget or nil,grenadeCasts=(z.grenadeCount or 0)-grenadeBefore,skipped=skipped,maxed=maxed,detectors=detectors,levels=levels,loss=delta,lives=z.lives,cash=z.cash,towers=#z.towers,time=z.time-start,remaining=#z.enemies,remainingHP=remainingHP,income=z.income,spent=z.spent,bonuses=z.bonuses,hpDamage=hpDamage,shieldDamage=shieldDamage,paidDamage=paidDamage,sludgeHits=sludgeHits}
             if z.lives>0 and unknown==0 then checkpoint(wi) end
             if notify then notify(wi,z) end
             if z.lives<=0 or unknown>0 then break end
@@ -1556,7 +1569,7 @@ function m.new(c,routes,los,spots,initSlice)
         local improvedAt=0
         local bestRank=-math.huge
         local function policyKey(p)
-            local fields={"allocator","vectorMode","reserve","liveWeight","investInterval","skipResidual","hpExponent","saturation","saturationPower","vectorQuery","capitalMode","capitalHorizon","lookAhead","priceExponent","timeWeight","portfolioWait","risk","siteBreadth","fast","earlySkip","skipDelay","querySearch","commitChain","focusType","focusWeight"}
+            local fields={"allocator","vectorMode","siteBias","emergencySpend","reserve","liveWeight","investInterval","skipResidual","hpExponent","saturation","saturationPower","vectorQuery","capitalMode","capitalHorizon","lookAhead","priceExponent","timeWeight","portfolioWait","risk","siteBreadth","fast","earlySkip","skipDelay","querySearch","commitChain","focusType","focusWeight"}
             local key={tostring(p.cancelEarly),tostring(p.grenades),tostring(p.grenadeScale)}
             for w=0,maxWave do
                 local v=settings(p,w)
@@ -1627,7 +1640,7 @@ function m.new(c,routes,los,spots,initSlice)
             local problem=weak(v)
             local failedStress
             local reason=not v.complete and (v.unknown>0 and "unknown_data" or v.lives<=0 and "defeat" or "enemies_remaining") or math.abs(v.ledgerError)>0.01 and "cash_mismatch" or "victory"
-            if s.progress then s.progress(i,n,v.to,v.lives,"result "..phase,{reason=reason,cash=v.cash,earlyLoss=v.earlyLoss,remaining=v.remaining,remainingHP=v.remainingHP,unknown=v.unknown,spent=v.spent,income=v.income,bonuses=v.bonuses,ledgerError=v.ledgerError,attempt=attempts,wave=v.to,reusedWaves=v.reusedWaves,bossHP=v.bossHP,lastLeak=v.lastLeak,towers=v.history[#v.history] and v.history[#v.history].towers or 0,maxed=v.history[#v.history] and v.history[#v.history].maxed or 0,time=v.time,refunds=v.refunds,allocator=policy.vectorMode and "factorized" or "legacy"}) end
+            if s.progress then s.progress(i,n,v.to,v.lives,"result "..phase,{reason=reason,cash=v.cash,earlyLoss=v.earlyLoss,remaining=v.remaining,remainingHP=v.remainingHP,unknown=v.unknown,spent=v.spent,income=v.income,bonuses=v.bonuses,ledgerError=v.ledgerError,attempt=attempts,wave=v.to,reusedWaves=v.reusedWaves,bossHP=v.bossHP,lastLeak=v.lastLeak,towers=v.history[#v.history] and v.history[#v.history].towers or 0,maxed=v.history[#v.history] and v.history[#v.history].maxed or 0,time=v.time,refunds=v.refunds,allocator=policy.vectorMode and "factorized" or "legacy",detectors=v.history[#v.history] and v.history[#v.history].detectors,levels=v.history[#v.history] and v.history[#v.history].levels}) end
             if reason=="victory" then
                 local ok=true
                 local worst=v.lives
@@ -1701,7 +1714,10 @@ function m.new(c,routes,los,spots,initSlice)
             retain(v,policy,problem,failedStress,checkpoints)
             return true
         end
-        for i=1,math.min(s.firstVerified and 12 or 16,#policies) do
+        -- Try all inexpensive vector roots before expensive legacy repair.
+        for i=1,#vectorRoots do
+            if s.cancel and s.cancel() then return end
+            if i>1 and os.clock()-began>=65 then break end
             rootCursor=i
             if not evaluate(policies[i],i,#policies,"seed") then return end
             if stopSearch() then break end
@@ -1718,7 +1734,7 @@ function m.new(c,routes,los,spots,initSlice)
             end
             round+=1
             -- Interleave fresh starts with repairs; do not wait for all roots.
-            if not best and rootCursor<#policies then
+            if not best and rootCursor<#policies and (rootCursor<#vectorRoots or round%4==0) then
                 rootCursor+=1
                 if not evaluate(policies[rootCursor],rootCursor,#policies,"seed") then return end
                 if stopSearch() then break end
@@ -1747,6 +1763,8 @@ function m.new(c,routes,los,spots,initSlice)
                 patch.from=from patch.to=to
                 patch.capitalHorizon=({15,22,35,55,80,110})[(i+round)%6+1]
                 if patch.vectorMode then
+                    patch.siteBias=({0.7,0.9,1,1.1,1.3,1.6})[(round+i)%6+1]
+                    patch.emergencySpend=(round+i)%2==0
                     patch.reserve=({0,2,4,6,9,12})[(i+round)%6+1]
                     patch.liveWeight=0.15+((round*3+i)%10)*0.16
                     patch.hpExponent=0.15+((round+i*5)%12)*0.06
@@ -1785,7 +1803,7 @@ function m.new(c,routes,los,spots,initSlice)
                 if p.repairs and #p.repairs>18 then table.remove(p.repairs,1) end
                 -- Periodic independent restarts break the repeated elite/checkpoint basin.
                 if stagnating and i%3==1 then
-                    local q=table.clone(policies[1+((round*17+i*7)%#policies)])
+                    local q=table.clone(vectorRoots[1+((round*17+i*7)%#vectorRoots)])
                     q.repairs=nil q.skipAges={}
                     q.capitalHorizon=15+(round*13+i*11)%90
                     q.lookAhead=2+(round+i)%4
@@ -1826,7 +1844,7 @@ function m.new(c,routes,los,spots,initSlice)
         -- Reuse the checkpoints from the exact successful route replays.
         -- Do not simulate the same winning moves a third time.
         prepared=bestPrepared
-        plan.model="adaptive_v35_factorized_capital"
+        plan.model="adaptive_v36_variant_aware_capital"
         plan.searchMode=s.firstVerified and "first_verified" or "optimize"
         plan.reusedVerifiedCheckpoints=prepared~=nil
         plan.repairAttempts=repairAttempts

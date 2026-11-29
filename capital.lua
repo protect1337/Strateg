@@ -2,6 +2,26 @@
 -- This is a candidate generator, not the combat verifier.
 local m={}
 local function key(st) return st.path1*10+st.path2 end
+local function family(e)
+    return table.concat({tostring(e.type),tostring(e.stealth==true),tostring(e.air==true),tostring(e.noCash==true)},"|")
+end
+-- Names alone are NOT identities. SpawnSequence may override stealth, health
+-- and shields. Preserve the original signature before combat changes HP/speed.
+function m.signature(e)
+    local resist={}
+    for k,v in pairs(e.resist or {}) do resist[#resist+1]=tostring(k)..":"..tostring(v) end
+    table.sort(resist)
+    return table.concat({family(e),tostring(e.maxHp or e.hp),tostring(e.maxShield or e.shield or 0),tostring(e.speed or 1),tostring(e.allReduction or 0),tostring(e.maxDamage or -1),table.concat(resist,",")},"|")
+end
+function m.selfTest()
+    local a={type="test",hp=100,speed=2,resist={Bullet=0.25}}
+    local b=table.clone(a) b.stealth=true
+    local d=table.clone(a) d.shield=50
+    assert(m.signature(a)~=m.signature(b),"stealth variant collision")
+    assert(m.signature(a)~=m.signature(d),"shield variant collision")
+    assert(m.signature(a)==m.signature(table.clone(a)),"unstable enemy identity")
+    return true
+end
 local function adjusted(raw,e,kind,ignore)
     local resist=ignore and 0 or math.clamp((e.resist or {})[tostring(kind)] or 0,0,1)
     local d=raw*(1-resist)*(1-math.clamp(e.allReduction or 0,0,1))
@@ -23,17 +43,38 @@ end
 function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,summon2,slice)
     local x={}
     local count=#c.economy.config.Waves
-    local types,typeIndex={},{}
+    local types,typeIndex,families={},{},{}
     local function register(e)
         if not e or not e.type then return end
-        local i=typeIndex[e.type]
+        local k=m.signature(e)
+        local i=typeIndex[k]
         if not i then
             i=#types+1
-            typeIndex[e.type]=i
+            typeIndex[k]=i
             types[i]=e
-            for _,k in ipairs(e.kids or {}) do register(k) end
+            local f=family(e)
+            local bucket=families[f] or {}
+            families[f]=bucket
+            bucket[#bucket+1]=i
+            for _,child in ipairs(e.kids or {}) do register(child) end
         end
         return i
+    end
+    local function identify(e)
+        local exact=typeIndex[e.capitalKey or m.signature(e)]
+        if exact then return exact end
+        -- Live snapshots contain residual shield and modified movement speed.
+        -- Never substitute a non-stealth template for a stealth enemy.
+        local bucket=families[family(e)]
+        if not bucket then return nil end
+        local best,err=nil,math.huge
+        for _,i in ipairs(bucket) do
+            local t=types[i]
+            local hp=e.maxHp or e.hp
+            local diff=math.abs((t.hp or 0)-hp)+math.abs((t.shield or 0)-(e.maxShield or e.shield or 0))*0.25
+            if diff<err then best,err=i,diff end
+        end
+        return best
     end
     local waves={}
     for wi=1,count do
@@ -133,14 +174,16 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
     end
     function x.choose(z,wi,age,opt,cap,chain,workSlice)
         local function pause() if workSlice then workSlice() end end
-        local current,progress,weights,portfolio={}, {}, {}, {}
+        local current,progress,weights,portfolio,urgency={}, {}, {}, {}, {}
         local total=0
         for _,e in ipairs(z.enemies) do
-            local i=typeIndex[e.type]
+            local i=identify(e)
             if i and not e.dead and not e.air then
                 local hp=math.max(0,e.hp+(e.shield or 0))
                 current[i]=(current[i] or 0)+hp
                 progress[i]=(progress[i] or 0)+hp*(e.dist or 0)
+                local eta=math.max(0.25,(route.length-(e.dist or 0))/math.max(0.1,e.speed or 1))
+                urgency[i]=(urgency[i] or 0)+hp/(1+eta/12)
                 total+=hp
             end
         end
@@ -151,12 +194,13 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
             local weight=0
             if not terminal then
                 for off=0,(opt.lookAhead or 4)-1 do
-                    local wave=waves[math.max(1,wi)+off]
+                    local wave=waves[math.min(count,math.max(1,wi)+off)]
                     if not wave then break end
                     weight+=(wave.load[i] or 0)/math.max(1,wave.total)/(1+off*0.65)
                 end
             end
             weight+=(opt.liveWeight or 0.8)*(current[i] or 0)/math.max(1,total)
+            if terminal then weight+=2*(urgency[i] or 0)/math.max(1,total) end
             weights[i]=weight
             portfolio[i]=0
             progress[i]=(progress[i] or 0)/math.max(1,current[i] or 0)
@@ -197,7 +241,7 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
             end
             weightedGun[k]=a weightedAbility[k]=b
         end
-        local early=opt.timeWeight or 0.6
+        local early=terminal and 0 or opt.timeWeight or 0.6
         local function value(pos,st)
             local k=key(st)
             local v=shape(pos,st,pause)
@@ -239,6 +283,7 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
                         local missing=math.max(0,cost-z.cash)
                         local delay=missing/math.max(10,50+total*0.03)+0.45*(goal.path1+goal.path2-(old and old.path1+old.path2 or 0))
                         local rank=gain/math.max(1,cost)^exponent/(1+delay/18)
+                        if not old then rank*=opt.siteBias or 1 end
                         if cost<=z.cash and rank>bestRank then
                             bestRank=rank
                             best={v=t,pos=pos,step=step,goal=goal,query=opt.vectorQuery or 0}
@@ -249,14 +294,27 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
         end
         for _,t in ipairs(z.towers) do pause() scan(t,t.pos) end
         if #z.towers<cap and z.cash>=base.cost then
-            for _,pos in ipairs(selected) do
+            local candidates=selected
+            if terminal then
+                candidates={}
+                for _,item in ipairs(sites) do candidates[#candidates+1]=item.pos end
+            end
+            for _,pos in ipairs(candidates) do
                 pause()
                 local free=true
                 for _,t in ipairs(z.towers) do if (t.pos-pos).Magnitude<spacing-0.01 then free=false break end end
                 if free then scan(nil,pos) end
             end
         end
-        if wi<count and #z.towers>0 and z.cash>200 and waitRank>bestRank*(opt.portfolioWait or 1.35) then return end
+        -- Do not indefinitely save money when current enemies are already
+        -- near the exit and a useful affordable investment exists.
+        local emergency=false
+        if best and total>0 and opt.emergencySpend then
+            for _,i in ipairs(active) do
+                if (urgency[i] or 0)>0 and portfolio[i]<demand[i]*0.8 and progress[i]>route.length*0.55 then emergency=true break end
+            end
+        end
+        if wi<count and not emergency and #z.towers>0 and z.cash>200 and waitRank>bestRank*(opt.portfolioWait or 1.35) then return end
         return best
     end
     -- Exact segment/sphere exit bound; intentionally ignores LOS for safe liquidation.
