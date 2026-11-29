@@ -175,6 +175,7 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
     function x.choose(z,wi,age,opt,cap,chain,workSlice)
         local function pause() if workSlice then workSlice() end end
         local current,progress,weights,portfolio,urgency={}, {}, {}, {}, {}
+        local threats={}
         local total=0
         for _,e in ipairs(z.enemies) do
             local i=identify(e)
@@ -184,6 +185,9 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
                 progress[i]=(progress[i] or 0)+hp*(e.dist or 0)
                 local eta=math.max(0.25,(route.length-(e.dist or 0))/math.max(0.1,e.speed or 1))
                 urgency[i]=(urgency[i] or 0)+hp/(1+eta/12)
+                if hp>0 and not e.invulnerable and not e.noDamage and not e.untargetable and not e.stasis then
+                    threats[#threats+1]={i=i,e=e,hp=hp,eta=eta,dist=e.dist or 0,rank=hp/(1+eta/8)}
+                end
                 total+=hp
             end
         end
@@ -194,13 +198,14 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
             local weight=0
             if not terminal then
                 for off=0,(opt.lookAhead or 4)-1 do
-                    local wave=waves[math.min(count,math.max(1,wi)+off)]
+                    local wave=waves[math.max(1,wi)+off]
                     if not wave then break end
                     weight+=(wave.load[i] or 0)/math.max(1,wave.total)/(1+off*0.65)
                 end
             end
             weight+=(opt.liveWeight or 0.8)*(current[i] or 0)/math.max(1,total)
             if terminal then weight+=2*(urgency[i] or 0)/math.max(1,total) end
+            if opt.focusType==types[i].type then weight*=opt.focusWeight or 2 end
             weights[i]=weight
             portfolio[i]=0
             progress[i]=(progress[i] or 0)/math.max(1,current[i] or 0)
@@ -253,7 +258,60 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
             end
             return sum
         end
-        if chain and opt.commitChain then
+        -- Remaining-path damage uses real speed, actual health and individual
+        -- deadlines. This is a conservative screening heuristic; replay still
+        -- checks bursts, targeting, healing, summons and cash exactly as before.
+        local urgent={}
+        if opt.deadlineMode and #threats>0 then
+            table.sort(threats,function(a,b) return a.rank>b.rank end)
+            local picked={}
+            for _,q in ipairs(threats) do
+                local bucket=q.i..":"..math.floor(q.dist/math.max(1,route.length)*4)
+                if not picked[bucket] then
+                    picked[bucket]=true urgent[#urgent+1]=q
+                    if #urgent>=10 then break end
+                end
+            end
+        end
+        local function remaining(pos,st,q,delay)
+            local k=key(st)
+            local geom=shape(pos,st,pause)
+            local speed=math.max(0.1,q.e.speed or 1)
+            if (q.e.sludgeUntil or 0)>z.time then speed*=1.8 end
+            local from=q.dist+speed*(delay or 0)
+            local a=exposure(geom.gun,from)
+            local b=geom.grenade and exposure(geom.grenade,from) or 0
+            local templateSpeed=math.max(0.1,types[q.i].speed or 1)
+            return (a*rate[k][q.i]+b*abilityRate[k][q.i])*templateSpeed/speed
+        end
+        local pressure,liveMass=0,0
+        for _,q in ipairs(urgent) do
+            local coverage=0
+            for _,t in ipairs(z.towers) do
+                pause()
+                coverage+=remaining(t.pos,t.st,q,math.max(0,(t.stunUntil or 0)-z.time))
+            end
+            -- Other enemies consume firing time. Discount optimistic
+            -- independent target damage instead of assuming unlimited service.
+            q.coverage=coverage/(1+math.max(0,#z.enemies-1)*(opt.contention or 0.07))
+            q.deficit=math.max(0,q.hp-q.coverage)
+            q.weight=1/(1+q.eta/12)
+            if opt.focusType==q.e.type then q.weight*=opt.focusWeight or 2 end
+            pressure+=q.deficit*q.weight
+            liveMass+=q.hp*q.weight
+        end
+        local urgentMode=#urgent>0 and pressure>math.max(8,math.min(z.lives*0.18,liveMass*0.12))
+        local function marginal(pos,old,goal,delay)
+            local result=0
+            for _,q in ipairs(urgent) do
+                local before=old and remaining(pos,old,q,0) or 0
+                local after=old and math.min(before,remaining(pos,old,q,delay)) or 0
+                local improvement=remaining(pos,goal,q,delay)-after
+                result+=math.min(q.deficit,improvement)*q.weight
+            end
+            return result
+        end
+        if chain and opt.commitChain and not urgentMode then
             for _,t in ipairs(z.towers) do
                 if (t.pos-chain.pos).Magnitude<0.1 then
                     local goal=byKey[chain.path1*10+chain.path2]
@@ -266,8 +324,21 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
             end
         end
         local best,bestRank,waitRank=nil,0,0
-        local budget=z.cash+(wi<count and (opt.reserve or 0)*math.max(250,z.cash*0.4) or 0)
+        local horizon=opt.capitalHorizon or 30
+        local projected=math.max(0,z.cashRate or 0)*horizon
+        local budget=z.cash+(wi<count and math.min((opt.reserve or 0)*math.max(250,z.cash*0.4),projected) or 0)
         local exponent=terminal and math.min(0.35,opt.priceExponent or 0.5) or opt.priceExponent or 0.5
+        local shortlist={}
+        local function offer(item)
+            local n=#shortlist
+            if n>=24 and item.rank<=shortlist[n].rank then return end
+            local j=n+1
+            while j>1 and item.rank>shortlist[j-1].rank do
+                shortlist[j]=shortlist[j-1] j-=1
+            end
+            shortlist[j]=item
+            if #shortlist>24 then shortlist[25]=nil end
+        end
         local function scan(t,pos)
             local old=t and t.st
             local cost0=old and old.cost or 0
@@ -281,13 +352,15 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
                     if step and step.cost-cost0<=z.cash then
                         local gain=value(pos,goal)-oldValue
                         local missing=math.max(0,cost-z.cash)
-                        local delay=missing/math.max(10,50+total*0.03)+0.45*(goal.path1+goal.path2-(old and old.path1+old.path2 or 0))
+                        local steps=goal.path1+goal.path2-(old and old.path1+old.path2 or 0)+(old and 0 or 1)
+                        local delay=missing/math.max(1,z.cashRate or 0)+0.45*steps
                         local rank=gain/math.max(1,cost)^exponent/(1+delay/18)
                         if not old then rank*=opt.siteBias or 1 end
-                        if cost<=z.cash and rank>bestRank then
-                            bestRank=rank
-                            best={v=t,pos=pos,step=step,goal=goal,query=opt.vectorQuery or 0}
-                        elseif cost>z.cash and rank>waitRank then waitRank=rank end
+                        if cost<=z.cash then
+                            local item={v=t,pos=pos,step=step,goal=goal,query=opt.vectorQuery or 0,rank=rank,cost=cost,delay=delay}
+                            if rank>bestRank then bestRank=rank best=item end
+                            if urgentMode then offer(item) end
+                        elseif rank>waitRank then waitRank=rank end
                     end
                 end
             end
@@ -306,6 +379,43 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
                 if free then scan(nil,pos) end
             end
         end
+        if urgentMode then
+            -- Ensure immediate upgrades and placements compete with full chains.
+            -- Add deadline-focused candidates that may have poor global value.
+            local urgentBest,urgentRank=nil,0
+            local function test(item)
+                local old=item.v and item.v.st
+                local benefit=marginal(item.pos,old,item.goal,item.delay)
+                local rank=benefit/math.max(1,item.cost)^0.25
+                if rank>urgentRank then urgentBest,urgentRank=item,rank end
+            end
+            for _,item in ipairs(shortlist) do pause() test(item) end
+            for _,t in ipairs(z.towers) do
+                pause()
+                local a,b=t.st.path1,t.st.path2
+                for _,step in ipairs({byKey[(a+1)*10+b] or false,byKey[a*10+b+1] or false}) do
+                    if step and step.cost>t.st.cost and step.cost-t.st.cost<=z.cash then
+                        test({v=t,pos=t.pos,step=step,goal=step,query=t.pendingQuery or t.query or 0,cost=step.cost-t.st.cost,delay=0.45})
+                    end
+                end
+            end
+            if #z.towers<cap and z.cash>=base.cost then
+                -- Top affordable final-site solutions must be evaluated using
+                -- actual remaining route, not only the global-value shortlist.
+                for _,pos in ipairs(selected) do
+                    pause()
+                    local free=true
+                    for _,t in ipairs(z.towers) do if (t.pos-pos).Magnitude<spacing-0.01 then free=false break end end
+                    if free then
+                        for _,goal in ipairs(goals) do
+                            if goal.cost>z.cash then break end
+                            test({pos=pos,step=base,goal=goal,query=opt.vectorQuery or 0,cost=goal.cost,delay=0.45*(1+goal.path1+goal.path2)})
+                        end
+                    end
+                end
+            end
+            if urgentBest and urgentRank>0 then return urgentBest end
+        end
         -- Do not indefinitely save money when current enemies are already
         -- near the exit and a useful affordable investment exists.
         local emergency=false
@@ -314,7 +424,7 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
                 if (urgency[i] or 0)>0 and portfolio[i]<demand[i]*0.8 and progress[i]>route.length*0.55 then emergency=true break end
             end
         end
-        if wi<count and not emergency and #z.towers>0 and z.cash>200 and waitRank>bestRank*(opt.portfolioWait or 1.35) then return end
+        if wi<count and not emergency and not urgentMode and #z.towers>0 and z.cash>200 and waitRank>bestRank*(opt.portfolioWait or 1.35) then return end
         return best
     end
     -- Exact segment/sphere exit bound; intentionally ignores LOS for safe liquidation.

@@ -1,4 +1,4 @@
-local m={version="adaptive-v36"}
+local m={version="adaptive-v37"}
 
 function m.new(c,routes,los,spots,initSlice)
     local x={}
@@ -441,6 +441,11 @@ function m.new(c,routes,los,spots,initSlice)
             if z.cash<base.cost and #z.towers==0 then return end
             local opt=settings(policy,wi)
             if opt.vectorMode then
+                local elapsed=math.max(dt,z.time-(z.cashSampleAt or z.time-dt))
+                local earned=math.max(0,z.income-(z.cashSampleIncome or z.income))
+                local alpha=1-math.exp(-elapsed/6)
+                z.cashRate=(z.cashRate or 0)*(1-alpha)+earned/elapsed*alpha
+                z.cashSampleAt=z.time z.cashSampleIncome=z.income
                 -- Sales are allowed independently of the investment wake-up.
                 -- Replay uses the same conservative bound and actual game sell rate.
                 local front=saleFront(wi,age)
@@ -1569,7 +1574,7 @@ function m.new(c,routes,los,spots,initSlice)
         local improvedAt=0
         local bestRank=-math.huge
         local function policyKey(p)
-            local fields={"allocator","vectorMode","siteBias","emergencySpend","reserve","liveWeight","investInterval","skipResidual","hpExponent","saturation","saturationPower","vectorQuery","capitalMode","capitalHorizon","lookAhead","priceExponent","timeWeight","portfolioWait","risk","siteBreadth","fast","earlySkip","skipDelay","querySearch","commitChain","focusType","focusWeight"}
+            local fields={"allocator","vectorMode","deadlineMode","contention","siteBias","emergencySpend","reserve","liveWeight","investInterval","skipResidual","hpExponent","saturation","saturationPower","vectorQuery","capitalMode","capitalHorizon","lookAhead","priceExponent","timeWeight","portfolioWait","risk","siteBreadth","fast","earlySkip","skipDelay","querySearch","commitChain","focusType","focusWeight"}
             local key={tostring(p.cancelEarly),tostring(p.grenades),tostring(p.grenadeScale)}
             for w=0,maxWave do
                 local v=settings(p,w)
@@ -1714,8 +1719,24 @@ function m.new(c,routes,los,spots,initSlice)
             retain(v,policy,problem,failedStress,checkpoints)
             return true
         end
-        -- Try all inexpensive vector roots before expensive legacy repair.
+        -- Keep a portion of cheap baseline roots. Deadline-aware variants
+        -- run as independent policies and preserve full combat verification.
+        for i=1,math.min(18,#vectorRoots) do
+            local p=table.clone(vectorRoots[i])
+            p.deadlineMode=true p.emergencySpend=true
+            p.contention=({0.025,0.07,0.15})[i%3+1]
+            p.commitChain=true
+            p.priceExponent=({-0.1,0.05,0.22,0.45})[i%4+1]
+            p.reserve=({0,2,4,8})[i%4+1]
+            p.fast=false
+            if s.cancel and s.cancel() then return end
+            if os.clock()-began>=35 then break end
+            if not evaluate(p,i,18,"deadline seed") then return end
+            if stopSearch() then break end
+        end
+        -- Try inexpensive vector roots before expensive legacy repair.
         for i=1,#vectorRoots do
+            if stopSearch() then break end
             if s.cancel and s.cancel() then return end
             if i>1 and os.clock()-began>=65 then break end
             rootCursor=i
@@ -1748,6 +1769,7 @@ function m.new(c,routes,los,spots,initSlice)
             local tested=0
             for i=1,count do
                 if s.cancel and s.cancel() then return end
+                if not best and (attempts>=120 or os.clock()-began>=90) then break end
                 local parent=parents[1+((round+i-2)%math.min(#parents,i%4==0 and 24 or 6))]
                 if i%4==0 and #diverse>0 then parent=diverse[1+((round+i)%#diverse)] end
                 local source=parent.stress or parent.v
@@ -1763,6 +1785,8 @@ function m.new(c,routes,los,spots,initSlice)
                 patch.from=from patch.to=to
                 patch.capitalHorizon=({15,22,35,55,80,110})[(i+round)%6+1]
                 if patch.vectorMode then
+                    patch.deadlineMode=i%3~=0
+                    patch.contention=({0.025,0.07,0.15})[(round+i)%3+1]
                     patch.siteBias=({0.7,0.9,1,1.1,1.3,1.6})[(round+i)%6+1]
                     patch.emergencySpend=(round+i)%2==0
                     patch.reserve=({0,2,4,6,9,12})[(i+round)%6+1]
@@ -1774,14 +1798,14 @@ function m.new(c,routes,los,spots,initSlice)
                     patch.skipResidual=({0.08,0.18,0.35})[(round+i)%3+1]
                 end
                 patch.lookAhead=({2,3,4,5})[(i+round)%4+1]
-                patch.priceExponent=0.25+((round+i)%7)*0.10
+                patch.priceExponent=patch.deadlineMode and (-0.12+((round+i)%6)*0.10) or (0.25+((round+i)%7)*0.10)
                 patch.timeWeight=0.10+((round*3+i)%8)*0.13
                 patch.portfolioWait=0.85+((round+i)%6)*0.20
                 patch.risk=0.65+((round+i)%5)*0.16
                 patch.siteBreadth=({3,6,9})[(i+round)%3+1]
                 patch.querySearch=(i+round)%4~=0
-                patch.commitChain=(i+round)%3~=0
-                if not best and source.lastLeak and i%2==1 then
+                patch.commitChain=patch.deadlineMode or (i+round)%3~=0
+                if not best and source.lastLeak and (patch.deadlineMode or i%2==1) then
                     patch.focusType=source.lastLeak.type
                     patch.focusWeight=1.5+(round%3)*0.5
                 else patch.focusType=nil patch.focusWeight=nil end
@@ -1802,7 +1826,7 @@ function m.new(c,routes,los,spots,initSlice)
                 end
                 if p.repairs and #p.repairs>18 then table.remove(p.repairs,1) end
                 -- Periodic independent restarts break the repeated elite/checkpoint basin.
-                if stagnating and i%3==1 then
+                if stagnating and i%3==1 and not patch.deadlineMode then
                     local q=table.clone(vectorRoots[1+((round*17+i*7)%#vectorRoots)])
                     q.repairs=nil q.skipAges={}
                     q.capitalHorizon=15+(round*13+i*11)%90
@@ -1816,7 +1840,7 @@ function m.new(c,routes,los,spots,initSlice)
                     q.commitChain=(round+i)%3~=0
                     q.fast=false q.earlySkip=false
                     p=q parent=nil from=0 to=maxWave
-                elseif stagnating and i%3==2 then
+                elseif stagnating and i%3==2 and not patch.deadlineMode then
                     -- Change actual combat/economic settings before the first damaging wave.
                     local first=weak(source)
                     from=math.max(0,first-3-(round%4))
@@ -1836,7 +1860,7 @@ function m.new(c,routes,los,spots,initSlice)
                 if stopSearch() then break end
                 if s.runtimeSlice then s.runtimeSlice() else task.wait() end
             end
-            assert(tested>0,"repair batch empty")
+            if tested==0 and not best then continue end
             if s.runtimeSlice then s.runtimeSlice() else task.wait(0.1) end
         end
         local plan=assert(best,"search ended without a validated plan")
@@ -1844,7 +1868,7 @@ function m.new(c,routes,los,spots,initSlice)
         -- Reuse the checkpoints from the exact successful route replays.
         -- Do not simulate the same winning moves a third time.
         prepared=bestPrepared
-        plan.model="adaptive_v36_variant_aware_capital"
+        plan.model="adaptive_v37_deadline_capital"
         plan.searchMode=s.firstVerified and "first_verified" or "optimize"
         plan.reusedVerifiedCheckpoints=prepared~=nil
         plan.repairAttempts=repairAttempts
