@@ -1,0 +1,303 @@
+-- Fast factorized allocation: game-derived geometry, enemy demand and upgrades.
+-- This is a candidate generator, not the combat verifier.
+local m={}
+local function key(st) return st.path1*10+st.path2 end
+local function adjusted(raw,e,kind,ignore)
+    local resist=ignore and 0 or math.clamp((e.resist or {})[tostring(kind)] or 0,0,1)
+    local d=raw*(1-resist)*(1-math.clamp(e.allReduction or 0,0,1))
+    if e.maxDamage and e.maxDamage>=0 then d=math.min(d,e.maxDamage) end
+    return math.max(0,d)
+end
+local function exposure(p,after)
+    local total,early=0,0
+    for _,w in ipairs(p.windows) do
+        local a=math.max(w.a,after or 0)
+        if w.b>a then
+            local n=w.b-a
+            total+=n
+            early+=n/(1+(a+w.b)/70)
+        end
+    end
+    return total,early
+end
+function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,summon2,slice)
+    local x={}
+    local count=#c.economy.config.Waves
+    local types,typeIndex={},{}
+    local function register(e)
+        if not e or not e.type then return end
+        local i=typeIndex[e.type]
+        if not i then
+            i=#types+1
+            typeIndex[e.type]=i
+            types[i]=e
+            for _,k in ipairs(e.kids or {}) do register(k) end
+        end
+        return i
+    end
+    local waves={}
+    for wi=1,count do
+        local load,total={},0
+        local w=c.forecast.wave(wi)
+        for _,e in ipairs(w and w.groups or {}) do
+            local i=register(e)
+            if i then
+                local hp=(e.hp+(e.shield or 0))*(e.count or 1)
+                load[i]=(load[i] or 0)+hp
+                total+=hp
+                for _,kid in ipairs(e.kids or {}) do
+                    local j=register(kid)
+                    if j then
+                        local h=(kid.hp+(kid.shield or 0))*(e.count or 1)
+                        load[j]=(load[j] or 0)+h
+                        total+=h
+                    end
+                end
+            end
+        end
+        waves[wi]={load=load,total=total}
+    end
+    for _,list in ipairs({summon1,summon2}) do for _,e in ipairs(list) do register(e) end end
+    local n=#types
+    local demand={}
+    for i,e in ipairs(types) do demand[i]=math.max(1,e.hp+(e.shield or 0)) end
+    local byKey,rate,abilityRate,rangeAbility={}, {}, {}, {}
+    for _,st in ipairs(goals) do
+        local k=key(st)
+        byKey[k]=st
+        local gun,ability={},{}
+        local g=grenadeSpec(st)
+        if g and (g.manual or g.passive or g.custom) then g=nil end
+        rangeAbility[k]=g
+        for i,e in ipairs(types) do
+            local allowed=not e.air and (not e.stealth or st.stealthDetection)
+            local speed=math.max(0.1,e.speed or 1)
+            local burst=math.max(1,st.burstSize or 1)
+            local cycle=math.max(0.05,st.reload or 1)+(burst-1)*math.max(0.05,st.burstInterval or 0)
+            gun[i]=allowed and math.min(demand[i],adjusted(st.damage or 0,e,st.damageType,st.ignoreResistance))*burst/cycle/speed or 0
+            ability[i]=allowed and g and adjusted(g.damage*(g.estimated and 0.65 or 1),e,g.kind,false)/math.max(0.05,g.cooldown)/speed*0.7 or 0
+        end
+        rate[k]=gun abilityRate[k]=ability
+    end
+    -- Preserve sites from every section rather than only the entrance.
+    local selected,seen={},{}
+    local function pick(metric,limit)
+        local sorted=table.clone(sites)
+        table.sort(sorted,function(a,b)
+            local av,bv=metric(a),metric(b)
+            if av~=bv then return av>bv end
+            return a.i<b.i
+        end)
+        local added=0
+        for _,s in ipairs(sorted) do
+            if not seen[s.i] and metric(s)>0 then
+                seen[s.i]=true selected[#selected+1]=s.pos added+=1
+                if added>=limit then break end
+            end
+        end
+    end
+    pick(function(s) return s.a.length end,36)
+    pick(function(s) return s.b.length end,36)
+    pick(function(s) return s.a.length/(1+s.a.first/35) end,24)
+    for sector=1,8 do
+        pick(function(s) return (s.b.sectors[sector] or 0)+(s.a.sectors[sector] or 0) end,12)
+        if slice then slice() end
+    end
+    local geometry={}
+    local function shape(pos,st)
+        local list=geometry[pos]
+        if not list then list={} geometry[pos]=list end
+        local k=key(st)
+        if list[k] then return list[k] end
+        local gun=profile(pos,st.range,idx,slice)
+        local a,b=exposure(gun)
+        local g=rangeAbility[k]
+        local grenade=g and profile(pos,g.range,idx,slice,g.independent==true) or nil
+        local d,e=0,0
+        if grenade then d,e=exposure(grenade) end
+        local v={gun=gun,grenade=grenade,length=a,early=b,gLength=d,gEarly=e}
+        list[k]=v
+        return v
+    end
+    local function nextStep(old,goal)
+        if not old then return base end
+        local a,b=old.path1,old.path2
+        local one=goal.path1>a and byKey[(a+1)*10+b] or nil
+        local two=goal.path2>b and byKey[a*10+b+1] or nil
+        if not one then return two end
+        if not two then return one end
+        local function rank(st)
+            return ((st.dps or 0)-(old.dps or 0)+0.2*(st.range-old.range))/math.max(1,st.cost-old.cost)
+        end
+        return rank(one)>=rank(two) and one or two
+    end
+    function x.choose(z,wi,age,opt,cap,chain,workSlice)
+        local function pause() if workSlice then workSlice() end end
+        local current,progress,weights,portfolio={}, {}, {}, {}
+        local total=0
+        for _,e in ipairs(z.enemies) do
+            local i=typeIndex[e.type]
+            if i and not e.dead and not e.air then
+                local hp=math.max(0,e.hp+(e.shield or 0))
+                current[i]=(current[i] or 0)+hp
+                progress[i]=(progress[i] or 0)+hp*(e.dist or 0)
+                total+=hp
+            end
+        end
+        local w=c.forecast.wave(wi)
+        local terminal=wi==count and w and age>=w.last+1
+        if terminal and total<=0 then return end
+        for i=1,n do
+            local weight=0
+            if not terminal then
+                for off=0,(opt.lookAhead or 4)-1 do
+                    local wave=waves[math.max(1,wi)+off]
+                    if not wave then break end
+                    weight+=(wave.load[i] or 0)/math.max(1,wave.total)/(1+off*0.65)
+                end
+            end
+            weight+=(opt.liveWeight or 0.8)*(current[i] or 0)/math.max(1,total)
+            weights[i]=weight
+            portfolio[i]=0
+            progress[i]=(progress[i] or 0)/math.max(1,current[i] or 0)
+        end
+        local function lengths(v,i)
+            if not terminal then return v.length,v.early,v.gLength,v.gEarly end
+            local a,b=exposure(v.gun,progress[i])
+            local d,e=0,0
+            if v.grenade then d,e=exposure(v.grenade,progress[i]) end
+            return a,b,d,e
+        end
+        for _,t in ipairs(z.towers) do
+            pause()
+            local k=key(t.st)
+            local v=shape(t.pos,t.st)
+            for i=1,n do
+                if weights[i]>0 then
+                    local a,_,d=lengths(v,i)
+                    portfolio[i]+=a*rate[k][i]+d*abilityRate[k][i]
+                end
+            end
+        end
+        local active={}
+        for i=1,n do
+            local hp=demand[i]
+            weights[i]/=math.max(10,hp)^(opt.hpExponent or 0.5)
+            weights[i]/=(1+portfolio[i]/hp*(opt.saturation or 0.3))^(opt.saturationPower or 1.5)
+            if weights[i]>0 then active[#active+1]=i end
+        end
+        -- Factor the dot product out of the site loop: O(S*E+P*S), not O(P*S*E).
+        local weightedGun,weightedAbility={},{}
+        for _,st in ipairs(goals) do
+            local k=key(st)
+            local a,b=0,0
+            for _,i in ipairs(active) do
+                a+=weights[i]*rate[k][i]
+                b+=weights[i]*abilityRate[k][i]
+            end
+            weightedGun[k]=a weightedAbility[k]=b
+        end
+        local early=opt.timeWeight or 0.6
+        local function value(pos,st)
+            local k=key(st)
+            local v=shape(pos,st)
+            if not terminal then return (v.length+early*v.early)*weightedGun[k]+(v.gLength+early*v.gEarly)*weightedAbility[k] end
+            local sum=0
+            for _,i in ipairs(active) do
+                local a,b,d,e=lengths(v,i)
+                sum+=weights[i]*((a+early*b)*rate[k][i]+(d+early*e)*abilityRate[k][i])
+            end
+            return sum
+        end
+        if chain and opt.commitChain then
+            for _,t in ipairs(z.towers) do
+                if (t.pos-chain.pos).Magnitude<0.1 then
+                    local goal=byKey[chain.path1*10+chain.path2]
+                    if goal and goal.cost>t.st.cost and goal.cost-t.st.cost<=z.cash and goal.path1>=t.st.path1 and goal.path2>=t.st.path2 and (not terminal or value(t.pos,goal)>value(t.pos,t.st)) then
+                        local step=nextStep(t.st,goal)
+                        if step then return {v=t,pos=t.pos,step=step,goal=goal,query=opt.vectorQuery or 0} end
+                    end
+                    break
+                end
+            end
+        end
+        local best,bestRank,waitRank=nil,0,0
+        local budget=z.cash+(wi<count and (opt.reserve or 0)*math.max(250,z.cash*0.4) or 0)
+        local exponent=terminal and math.min(0.35,opt.priceExponent or 0.5) or opt.priceExponent or 0.5
+        local function scan(t,pos)
+            local old=t and t.st
+            local cost0=old and old.cost or 0
+            local oldValue=old and value(pos,old) or 0
+            for j,goal in ipairs(goals) do
+                if j%12==0 then pause() end
+                local cost=goal.cost-cost0
+                if cost>budget then break end
+                if cost>0 and (not old or goal.path1>=old.path1 and goal.path2>=old.path2) then
+                    local step=nextStep(old,goal)
+                    if step and step.cost-cost0<=z.cash then
+                        local gain=value(pos,goal)-oldValue
+                        local missing=math.max(0,cost-z.cash)
+                        local delay=missing/math.max(10,50+total*0.03)+0.45*(goal.path1+goal.path2-(old and old.path1+old.path2 or 0))
+                        local rank=gain/math.max(1,cost)^exponent/(1+delay/18)
+                        if cost<=z.cash and rank>bestRank then
+                            bestRank=rank
+                            best={v=t,pos=pos,step=step,goal=goal,query=opt.vectorQuery or 0}
+                        elseif cost>z.cash and rank>waitRank then waitRank=rank end
+                    end
+                end
+            end
+        end
+        for _,t in ipairs(z.towers) do pause() scan(t,t.pos) end
+        if #z.towers<cap and z.cash>=base.cost then
+            for _,pos in ipairs(selected) do
+                pause()
+                local free=true
+                for _,t in ipairs(z.towers) do if (t.pos-pos).Magnitude<spacing-0.01 then free=false break end end
+                if free then scan(nil,pos) end
+            end
+        end
+        if wi<count and #z.towers>0 and z.cash>200 and waitRank>bestRank*(opt.portfolioWait or 1.35) then return end
+        return best
+    end
+    -- Exact segment/sphere exit bound; intentionally ignores LOS for safe liquidation.
+    local exitCache={}
+    function x.expired(t,first)
+        local k=key(t.st)
+        local row=exitCache[t.pos]
+        if not row then row={} exitCache[t.pos]=row end
+        local bound=row[k]
+        if bound==nil then
+            local reach=0
+            for _,st in ipairs(goals) do
+                if st.path1>=t.st.path1 and st.path2>=t.st.path2 then
+                    reach=math.max(reach,st.range)
+                    local g=rangeAbility[key(st)]
+                    if g then reach=math.max(reach,g.range) end
+                end
+            end
+            reach+=2
+            bound=-math.huge
+            for i=2,#route.points do
+                local a=route.points[i-1]
+                local v=route.points[i]-a
+                local len=v.Magnitude
+                if len>0 then
+                    local u=v/len
+                    local q=t.pos-a
+                    local center=q:Dot(u)
+                    local h=(q-u*center).Magnitude
+                    if h<=reach then
+                        local d=math.sqrt(math.max(0,reach*reach-h*h))
+                        if center+d>=0 and center-d<=len then
+                            bound=math.max(bound,route.lengths[i-1]+math.min(len,center+d))
+                        end
+                    end
+                end
+            end
+            row[k]=bound
+        end
+        return bound<first
+    end
+    return x
+end
+return m

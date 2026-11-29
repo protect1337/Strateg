@@ -18,6 +18,7 @@ local ok, err = xpcall(function()
         combat = load("combat"),
         economy = load("economy").new(common),
         placement = load("placement"),
+        capital = load("capital"),
         ability = load("ability"),
         goodskip = load("goodskip"),
         path = require(common.PathHandler),
@@ -191,8 +192,13 @@ local ok, err = xpcall(function()
                                 local perf=plan.preflightPerformance
                                 if perf then print(string.format("[Strateg] preflight CPU %.2fs | peak slice %.2fms | yields %d",perf.cpuSeconds,perf.peakSliceMs,perf.yields)) end
                                 if not plan.ready or plan.to~=#ctx.economy.config.Waves then
-                                    retryScanAt=os.clock()+0.5
-                                    print(string.format("[Strateg] retrying | reached %d/18 | HP %.1f",plan.to,plan.lives or 0))
+                                    if plan.reason=="search_budget_exhausted" then
+                                        rejectedMap=snap.map
+                                        print(string.format("[Strateg] NOT READY | search budget exhausted | %d attempts | reached %d/%d | HP %.1f",plan.attempts or 0,plan.to or 0,#ctx.economy.config.Waves,plan.lives or 0))
+                                    else
+                                        retryScanAt=os.clock()+0.5
+                                        print(string.format("[Strateg] retrying | reached %d/18 | HP %.1f",plan.to,plan.lives or 0))
+                                    end
                                     log.record("decisions",{event="preflight_rejected",loss=plan.loss,wave=plan.to})
                                     return
                                 end

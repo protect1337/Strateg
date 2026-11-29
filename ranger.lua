@@ -30,6 +30,12 @@ function m.new(common)
         return table.clone(v)
     end
 
+    function r.sellRefund(cost)
+        local ok,rate=pcall(util.GetSellReturnRate,false,0)
+        if not ok or type(rate)~="number" or rate<=0 or rate>1 then return 0 end
+        return math.floor(cost*rate)
+    end
+
     function r.upgrades(t)
         local out = {}
         for path = 1, 2 do

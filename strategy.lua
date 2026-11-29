@@ -1,4 +1,4 @@
-local m={version="adaptive-v34"}
+local m={version="adaptive-v35"}
 
 function m.new(c,routes,los,spots,initSlice)
     local x={}
@@ -204,6 +204,27 @@ function m.new(c,routes,los,spots,initSlice)
         p.querySearch=true p.commitChain=true p.fast=false
         table.insert(policies,i,p)
     end
+    -- Diverse, map-independent allocation policies. Parameters are not plans.
+    -- The first configurations came from the offline mathematical experiment.
+    local roots={
+        {8,0.29,2.48,4,0.33,5,0,2,0.18,0.63,0.58,2.10,1.42},
+        {2,-0.045,0.21,12,1.03,999,1,1.25,0.35,0.69,0.39,1.57,1.06},
+        {6,0.42,0.67,12,0.71,12,0,0.75,0.08,0.50,0.20,2.42,1.28},
+        {4,0.31,0.30,6,0.75,999,1,1.25,0.08,0.47,0.44,1.22,1.58},
+        {4,0.43,0.24,9,0.08,0,1,0.75,0.18,0.62,0.13,1.79,1.20},
+        {7,0.14,0.41,12,0.92,25,1,2,0.35,0.84,0.38,1.59,1.45},
+    }
+    local function vectorPolicy(a,i)
+        return {allocator=6,vectorMode=true,grenades=true,capitalHorizon=75,lookAhead=a[1],priceExponent=a[2],timeWeight=a[3],reserve=a[4],liveWeight=a[5],fast=a[6]<999,skipDelay=a[6],commitChain=a[7]==1,investInterval=a[8],skipResidual=a[9],hpExponent=a[10],saturation=a[11],saturationPower=a[12],portfolioWait=a[13],vectorQuery=i%7==0 and 2 or 0,querySearch=false,earlySkip=false}
+    end
+    local vectorRoots={}
+    for i,a in ipairs(roots) do vectorRoots[#vectorRoots+1]=vectorPolicy(a,i) end
+    for i=1,42 do
+        local a={2+(i*5)%7,0.05+(i*17%19)*0.043,0.15+(i*11%21)*0.125,({0,2,4,6,9,12})[i%6+1],0.1+(i*13%19)*0.085,({0,5,12,25,999,999})[i%6+1],i%3==0 and 0 or 1,({0.75,1.25,2,3})[i%4+1],({0.08,0.18,0.35})[i%3+1],0.2+(i*7%13)*0.05,0.08+(i*13%17)*0.12,0.8+(i*11%15)*0.12,1.05+(i*3%13)*0.065}
+        vectorRoots[#vectorRoots+1]=vectorPolicy(a,i)
+    end
+    for i=#vectorRoots,1,-1 do table.insert(policies,1,vectorRoots[i]) end
+    local capitalByRoute={}
     local dt=0.05
     local earlyLimit=cfg.StartingLives*0.10
     local stressEarlyLimit=cfg.StartingLives*0.15
@@ -352,6 +373,41 @@ function m.new(c,routes,los,spots,initSlice)
         local function setQuery(t,mode)
             if mode~=nil and mode~=(t.pendingQuery or t.query or 0) then t.pendingQuery=mode t.queryAt=z.time+0.45 end
         end
+        local function allocator()
+            if not capitalByRoute[idx] then
+                capitalByRoute[idx]=c.capital.new(c,r,idx,profile,sites(),goals,base,spacing,grenadeSpec,summon1,summon2,slice)
+            end
+            return capitalByRoute[idx]
+        end
+        local function saleFront(wi,age)
+            local w=c.forecast.wave(wi)
+            if wi~=maxWave or not w or age<w.last+1 or #pending>0 or #z.enemies==0 then return end
+            local first=math.huge
+            for _,e in ipairs(z.enemies) do
+                if e.reverse then return end
+                if not e.dead then
+                    first=math.min(first,math.max(0,e.dist-(e.type=="Plague Doctor" and 24 or 6)))
+                end
+            end
+            return first<math.huge and first or nil
+        end
+        local function liquidate(t,wi,age,record)
+            local first=saleFront(wi,age)
+            if not first or not allocator().expired(t,first) then return false end
+            local refund=c.ranger.sellRefund(t.st.cost)
+            if refund<=0 then return false end
+            for j,v in ipairs(z.towers) do
+                if v==t then
+                    table.remove(z.towers,j)
+                    table.clear(nearest) indexed=0
+                    z.cash+=refund z.refunds=(z.refunds or 0)+refund
+                    if z.fundedChain and (z.fundedChain.pos-t.pos).Magnitude<0.1 then z.fundedChain=nil end
+                    if record then z.moves[#z.moves+1]={kind="sell",wave=wi,age=age,pos=c.physics.pack(t.pos),path1=t.st.path1,path2=t.st.path2,refund=refund,price=0} end
+                    return true
+                end
+            end
+            return false
+        end
         local function purchase(wi,age)
             pause()
             if replay then
@@ -360,6 +416,11 @@ function m.new(c,routes,los,spots,initSlice)
                 local p=c.physics.vec(a.pos)
                 local t
                 for _,v in ipairs(z.towers) do if (v.pos-p).Magnitude<0.1 then t=v break end end
+                if a.kind=="sell" then
+                    if not t or liquidate(t,wi,age,false) then cursor+=1 blockedMove=nil
+                    else blockedMove={wave=wi,age=age,index=cursor,required=0,cash=z.cash,pos=a.pos,path1=a.path1,path2=a.path2} end
+                    return
+                end
                 local st=stats[a.path1*10+a.path2]
                 if not st then return end
                 local success
@@ -372,6 +433,33 @@ function m.new(c,routes,los,spots,initSlice)
             end
             if z.cash<base.cost and #z.towers==0 then return end
             local opt=settings(policy,wi)
+            if opt.vectorMode then
+                -- Sales are allowed independently of the investment wake-up.
+                -- Replay uses the same conservative bound and actual game sell rate.
+                if saleFront(wi,age) then
+                    for j=#z.towers,1,-1 do
+                        if liquidate(z.towers[j],wi,age,true) then return end
+                    end
+                end
+                if z.time<(z.portfolioAt or 0) and wi>0 then return end
+                if z.cash<minPrice then return end
+                local choice=allocator().choose(z,wi,age,opt,cap,z.fundedChain,pause)
+                z.fundedChain=nil
+                z.portfolioAt=z.time+(opt.investInterval or 1.25)
+                if not choice then return end
+                local t,cost
+                if choice.v then t,cost=upgrade(choice.v,choice.step)
+                else t,cost=install(choice.pos,choice.goal.path1>=choice.goal.path2) end
+                if t then
+                    setQuery(t,choice.query)
+                    if opt.commitChain and choice.goal.cost>t.st.cost and choice.goal.cost-t.st.cost<=z.cash then
+                        z.fundedChain={pos=t.pos,path1=choice.goal.path1,path2=choice.goal.path2,query=choice.query,wave=wi}
+                    end
+                    z.portfolioAt=z.time+0.45
+                    z.moves[#z.moves+1]={wave=wi,age=age,pos=c.physics.pack(t.pos),path1=t.st.path1,path2=t.st.path2,price=cost,upper=t.upper,query=choice.query,finalChain=wi==maxWave}
+                end
+                return
+            end
             local elapsed=math.max(dt,z.time-(z.cashSampleAt or z.time-dt))
             local earned=math.max(0,z.income-(z.cashSampleIncome or z.income))
             local alpha=1-math.exp(-elapsed/6)
@@ -1199,6 +1287,11 @@ function m.new(c,routes,los,spots,initSlice)
                     if override~=nil then target=override>=0 and override or nil
                     elseif opt.fast then target=math.max(20.25,(opt.earlySkip and 20.25 or (w.last or 0)+0.5))+(opt.skipDelay or 0) end
                 end
+                if target and opt.vectorMode and not replay and not currentLive and not (policy.skipAges and policy.skipAges[wi]~=nil) then
+                    local remaining=0
+                    for _,e in ipairs(z.enemies) do remaining+=e.hp+(e.shield or 0) end
+                    if remaining>math.max(100,(w.hp+w.shield)*(opt.skipResidual or 0.18)) then target=nil end
+                end
                 if wi<maxWave and target and age+1e-6>=target and age<limit-dt then
                     skipped=true
                     z.skips[wi]=age
@@ -1230,10 +1323,10 @@ function m.new(c,routes,los,spots,initSlice)
             if live and live.acceptBoundary and live.acceptBoundary(wi,checkpoints[wi],cursor-1) then break end
         end
         local complete=#z.history==maxWave and #z.enemies==0 and #pending==0 and z.lives>0 and unknown==0
-        local ledgerError=z.cash-(initialCash+z.income+z.bonuses-z.spent)
+        local ledgerError=z.cash-(initialCash+z.income+z.bonuses+(z.refunds or 0)-z.spent)
         local bossHP=0
         for _,e in ipairs(z.enemies) do if e.type=="Plague Doctor" then bossHP+=e.hp end end
-        return {grenadeCasts=z.grenadeCount or 0,blockedMove=blockedMove,ledgerError=ledgerError,income=z.income,spent=z.spent,bonuses=z.bonuses,remainingHP=z.history[#z.history] and z.history[#z.history].remainingHP or 0,from=1,to=#z.history,targetWave=maxWave,loss=z.loss,lives=z.lives,earlyLoss=z.earlyLoss,cash=z.cash,time=z.time-(live and live.age or 0),history=z.history,moves=z.moves,skips=z.skips,complete=complete,remaining=#z.enemies,unknown=unknown,policy=policy,stress=stress,replayed=cursor-1,reusedWaves=firstWave-1,lastLeak=z.lastLeak,bossHP=bossHP},checkpoints
+        return {refunds=z.refunds or 0,grenadeCasts=z.grenadeCount or 0,blockedMove=blockedMove,ledgerError=ledgerError,income=z.income,spent=z.spent,bonuses=z.bonuses,remainingHP=z.history[#z.history] and z.history[#z.history].remainingHP or 0,from=1,to=#z.history,targetWave=maxWave,loss=z.loss,lives=z.lives,earlyLoss=z.earlyLoss,cash=z.cash,time=z.time-(live and live.age or 0),history=z.history,moves=z.moves,skips=z.skips,complete=complete,remaining=#z.enemies,unknown=unknown,policy=policy,stress=stress,replayed=cursor-1,reusedWaves=firstWave-1,lastLeak=z.lastLeak,bossHP=bossHP},checkpoints
     end
     local function objective(v,startHP)
         local lost=math.max(0,startHP-v.lives)
@@ -1462,7 +1555,7 @@ function m.new(c,routes,los,spots,initSlice)
         local improvedAt=0
         local bestRank=-math.huge
         local function policyKey(p)
-            local fields={"allocator","capitalMode","capitalHorizon","lookAhead","priceExponent","timeWeight","portfolioWait","risk","siteBreadth","fast","earlySkip","skipDelay","querySearch","commitChain","focusType","focusWeight"}
+            local fields={"allocator","vectorMode","reserve","liveWeight","investInterval","skipResidual","hpExponent","saturation","saturationPower","vectorQuery","capitalMode","capitalHorizon","lookAhead","priceExponent","timeWeight","portfolioWait","risk","siteBreadth","fast","earlySkip","skipDelay","querySearch","commitChain","focusType","focusWeight"}
             local key={tostring(p.cancelEarly),tostring(p.grenades),tostring(p.grenadeScale)}
             for w=0,maxWave do
                 local v=settings(p,w)
@@ -1607,13 +1700,21 @@ function m.new(c,routes,los,spots,initSlice)
             retain(v,policy,problem,failedStress,checkpoints)
             return true
         end
-        for i=1,math.min(s.firstVerified and 3 or 6,#policies) do
+        for i=1,math.min(s.firstVerified and 12 or 16,#policies) do
             rootCursor=i
             if not evaluate(policies[i],i,#policies,"seed") then return end
             if stopSearch() then break end
         end
         while not stopSearch() do
             if s.cancel and s.cancel() then return end
+            if not best and (attempts>=120 or os.clock()-began>=90) then
+                local diagnostic=table.clone(failed or {})
+                diagnostic.ready=false
+                diagnostic.reason="search_budget_exhausted"
+                diagnostic.attempts=attempts
+                diagnostic.computeTime=os.clock()-began
+                return nil,diagnostic
+            end
             round+=1
             -- Interleave fresh starts with repairs; do not wait for all roots.
             if not best and rootCursor<#policies then
@@ -1644,6 +1745,15 @@ function m.new(c,routes,los,spots,initSlice)
                 local patch=table.clone(settings(parent.p,from))
                 patch.from=from patch.to=to
                 patch.capitalHorizon=({15,22,35,55,80,110})[(i+round)%6+1]
+                if patch.vectorMode then
+                    patch.reserve=({0,2,4,6,9,12})[(i+round)%6+1]
+                    patch.liveWeight=0.15+((round*3+i)%10)*0.16
+                    patch.hpExponent=0.15+((round+i*5)%12)*0.06
+                    patch.saturation=0.08+((round*7+i)%15)*0.13
+                    patch.saturationPower=0.8+((round+i*2)%12)*0.14
+                    patch.investInterval=({0.75,1.25,2,3})[(round+i)%4+1]
+                    patch.skipResidual=({0.08,0.18,0.35})[(round+i)%3+1]
+                end
                 patch.lookAhead=({2,3,4,5})[(i+round)%4+1]
                 patch.priceExponent=0.25+((round+i)%7)*0.10
                 patch.timeWeight=0.10+((round*3+i)%8)*0.13
@@ -1715,7 +1825,7 @@ function m.new(c,routes,los,spots,initSlice)
         -- Reuse the checkpoints from the exact successful route replays.
         -- Do not simulate the same winning moves a third time.
         prepared=bestPrepared
-        plan.model="adaptive_v34_capital_lanes"
+        plan.model="adaptive_v35_factorized_capital"
         plan.searchMode=s.firstVerified and "first_verified" or "optimize"
         plan.reusedVerifiedCheckpoints=prepared~=nil
         plan.repairAttempts=repairAttempts

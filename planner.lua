@@ -451,12 +451,16 @@ function m.new(c)
 
     local function follow(s,goal,ts)
         if not goal then return end
-        local st=c.ranger.stats(goal.path1,goal.path2)
+        local st=goal.kind~="sell" and c.ranger.stats(goal.path1,goal.path2) or nil
         local t=goal.id and s.towers[goal.id]
         if not t and goal.pos then
             for _,v in pairs(s.towers) do
                 if v.owned and v.type=="Ranger" and (c.physics.vec(v.pos)-c.physics.vec(goal.pos)).Magnitude<2 then t=v break end
             end
+        end
+        if goal.kind=="sell" then
+            -- Only the live geometric sale lane may actually dispose of the tower.
+            return nil,t==nil
         end
         if goal.kind=="target" then return nil,true,t end
         if goal.live then
@@ -648,7 +652,7 @@ function m.new(c)
         local planned,plannedAction=false,nil
         while cursor<=#rollout.moves do
             local goal=rollout.moves[cursor]
-            if goal.kind=="target" and (goal.wave>s.wave or goal.wave==s.wave and (not s.waveAge or s.waveAge+0.15<(goal.age or 0))) then planned=true break end
+            if (goal.kind=="target" or goal.kind=="sell" or rollout.policy.vectorMode) and (goal.wave>s.wave or goal.wave==s.wave and s.waveAge and s.waveAge+0.15<(goal.age or 0)) then planned=true break end
             if final and goal.kind~="target" then goal=table.clone(goal) goal.live=true end
             local v,done,t=follow(s,goal,ts)
             if done then
