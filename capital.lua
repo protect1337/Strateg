@@ -160,11 +160,18 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
         list[k]=v
         return v
     end
-    local function nextStep(old,goal)
+    local function nextStep(old,goal,batch,budget)
         if not old then return base end
         local a,b=old.path1,old.path2
-        local one=goal.path1>a and byKey[(a+1)*10+b] or nil
-        local two=goal.path2>b and byKey[a*10+b+1] or nil
+        local function candidate(path)
+            local target=path==1 and goal.path1 or goal.path2
+            local from=path==1 and a or b
+            for level=(batch and target or math.min(target,from+1)),from+1,-1 do
+                local st=byKey[path==1 and level*10+b or a*10+level]
+                if st and st.cost-old.cost<=budget then return st end
+            end
+        end
+        local one,two=candidate(1),candidate(2)
         if not one then return two end
         if not two then return one end
         local function rank(st)
@@ -311,12 +318,12 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
             end
             return result
         end
-        if chain and opt.commitChain and not urgentMode then
+        if chain and opt.commitChain and (not urgentMode or terminal and opt.batchUpgrades) then
             for _,t in ipairs(z.towers) do
                 if (t.pos-chain.pos).Magnitude<0.1 then
                     local goal=byKey[chain.path1*10+chain.path2]
                     if goal and goal.cost>t.st.cost and goal.cost-t.st.cost<=z.cash and goal.path1>=t.st.path1 and goal.path2>=t.st.path2 and (not terminal or value(t.pos,goal)>value(t.pos,t.st)) then
-                        local step=nextStep(t.st,goal)
+                        local step=nextStep(t.st,goal,opt.batchUpgrades,z.cash)
                         if step then return {v=t,pos=t.pos,step=step,goal=goal,query=opt.vectorQuery or 0} end
                     end
                     break
@@ -327,7 +334,7 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
         local horizon=opt.capitalHorizon or 30
         local projected=math.max(0,z.cashRate or 0)*horizon
         local budget=z.cash+(wi<count and math.min((opt.reserve or 0)*math.max(250,z.cash*0.4),projected) or 0)
-        local exponent=terminal and math.min(0.35,opt.priceExponent or 0.5) or opt.priceExponent or 0.5
+        local exponent=terminal and 0 or opt.priceExponent or 0.5
         local shortlist={}
         local function offer(item)
             local n=#shortlist
@@ -348,11 +355,13 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
                 local cost=goal.cost-cost0
                 if cost>budget then break end
                 if cost>0 and (not old or goal.path1>=old.path1 and goal.path2>=old.path2) then
-                    local step=nextStep(old,goal)
+                    local step=nextStep(old,goal,opt.batchUpgrades,z.cash)
                     if step and step.cost-cost0<=z.cash then
                         local gain=value(pos,goal)-oldValue
                         local missing=math.max(0,cost-z.cash)
-                        local steps=goal.path1+goal.path2-(old and old.path1+old.path2 or 0)+(old and 0 or 1)
+                        local da=goal.path1-(old and old.path1 or 0)
+                        local db=goal.path2-(old and old.path2 or 0)
+                        local steps=(opt.batchUpgrades and ((da>0 and 1 or 0)+(db>0 and 1 or 0)) or da+db)+(old and 0 or 1)
                         local delay=missing/math.max(1,z.cashRate or 0)+0.45*steps
                         local rank=gain/math.max(1,cost)^exponent/(1+delay/18)
                         if not old then rank*=opt.siteBias or 1 end
@@ -386,7 +395,7 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
             local function test(item)
                 local old=item.v and item.v.st
                 local benefit=marginal(item.pos,old,item.goal,item.delay)
-                local rank=benefit/math.max(1,item.cost)^0.25
+                local rank=benefit/math.max(1,item.cost)^(terminal and 0 or 0.25)
                 if rank>urgentRank then urgentBest,urgentRank=item,rank end
             end
             for _,item in ipairs(shortlist) do pause() test(item) end
@@ -402,14 +411,20 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
             if #z.towers<cap and z.cash>=base.cost then
                 -- Top affordable final-site solutions must be evaluated using
                 -- actual remaining route, not only the global-value shortlist.
-                for _,pos in ipairs(selected) do
+                local urgentSites=selected
+                if terminal then
+                    urgentSites={}
+                    for _,site in ipairs(sites) do urgentSites[#urgentSites+1]=site.pos end
+                end
+                for _,pos in ipairs(urgentSites) do
                     pause()
                     local free=true
                     for _,t in ipairs(z.towers) do if (t.pos-pos).Magnitude<spacing-0.01 then free=false break end end
                     if free then
                         for _,goal in ipairs(goals) do
                             if goal.cost>z.cash then break end
-                            test({pos=pos,step=base,goal=goal,query=opt.vectorQuery or 0,cost=goal.cost,delay=0.45*(1+goal.path1+goal.path2)})
+                            local commands=opt.batchUpgrades and (1+(goal.path1>0 and 1 or 0)+(goal.path2>0 and 1 or 0)) or (1+goal.path1+goal.path2)
+                            test({pos=pos,step=base,goal=goal,query=opt.vectorQuery or 0,cost=goal.cost,delay=0.45*commands})
                         end
                     end
                 end

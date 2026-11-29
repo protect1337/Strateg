@@ -1,4 +1,4 @@
-local m={version="adaptive-v37"}
+local m={version="adaptive-v38"}
 
 function m.new(c,routes,los,spots,initSlice)
     local x={}
@@ -319,6 +319,16 @@ function m.new(c,routes,los,spots,initSlice)
             a.born=z.time
             a.healAt=z.time+12+0.9167
             a.summonAt=z.time+7+0.75
+            -- Calibrated against observed Plague Doctor ability signals and
+            -- movement snapshots. Count only conservative lower-bound pauses.
+            if a.type=="Plague Doctor" then
+                a.abilityMotion=true
+                a.sprayAt=z.time+5
+                a.stunCastAt=z.time+12.5
+                a.summonAt=z.time+9.5
+                a.birdAt=z.time+10
+                a.motionLockUntil=z.time
+            end
             a.smokeAt=math.huge
             a.summons=0
             a.smoke=false
@@ -433,7 +443,10 @@ function m.new(c,routes,los,spots,initSlice)
                 local success
                 if a.kind=="target" then
                     if t and t.st.path1==a.path1 and t.st.path2==a.path2 then success=t end
-                elseif t then success=upgrade(t,st) elseif st.cost==base.cost then success=install(p,a.upper) end
+                elseif t then
+                    -- Multi-level requests are atomic on one path, exactly
+                    -- like the executor's existing UpgradeTower command.
+                    if st.path1==t.st.path1 or st.path2==t.st.path2 then success=upgrade(t,st) end elseif st.cost==base.cost then success=install(p,a.upper) end
                 if success then setQuery(success,a.query) cursor+=1 blockedMove=nil
                 else blockedMove={wave=wi,age=age,index=cursor,required=t and st.cost-t.st.cost or st.cost,cash=z.cash,pos=a.pos,path1=a.path1,path2=a.path2} end
                 return
@@ -1037,6 +1050,9 @@ function m.new(c,routes,los,spots,initSlice)
                 q.burnUntil=z.time+math.max(0,e.burn and e.burn.Burn or 0)
                 q.burnTick=z.time
                 q.healAt=z.time+(e.bossHealIn or 12)
+                -- A live boss's phase is not known precisely from the snapshot.
+                -- Do not grant speculative extra firing time in a live rollout.
+                q.abilityMotion=false
                 q.smoke=e.smokeHealed or false
                 if q.smoke then q.smokeAt=z.time end
             end
@@ -1141,6 +1157,20 @@ function m.new(c,routes,los,spots,initSlice)
                             hit(e,2,"Fire",false,wi)
                         end
                         if not e.dead and e.type=="Plague Doctor" then
+                            if e.abilityMotion then
+                                if z.time+1e-6>=e.sprayAt then
+                                    e.sprayAt+=25
+                                    e.motionLockUntil=math.max(e.motionLockUntil or 0,z.time+2.5)
+                                end
+                                if z.time+1e-6>=e.stunCastAt then
+                                    e.stunCastAt+=30
+                                    e.motionLockUntil=math.max(e.motionLockUntil or 0,z.time+1.2)
+                                end
+                                if z.time+1e-6>=e.birdAt then
+                                    e.birdAt+=12
+                                    e.motionLockUntil=math.max(e.motionLockUntil or 0,z.time+0.4)
+                                end
+                            end
                             if z.time+1e-6>=e.healAt then
                                 e.hp=math.min(e.maxHp,e.hp+8750)
                                 e.healAt+=30
@@ -1162,6 +1192,7 @@ function m.new(c,routes,los,spots,initSlice)
                                 end
                             end
                             if z.time>=e.summonAt then
+                                if e.abilityMotion then e.motionLockUntil=math.max(e.motionLockUntil or 0,z.time+1.0) end
                                 for _,kid in ipairs(e.summons==0 and summon1 or summon2) do add(kid,e.dist-(kid.offset or 0)) end
                                 e.summons+=1
                                 e.summonAt+=e.summons==1 and 15 or 35
@@ -1197,7 +1228,7 @@ function m.new(c,routes,los,spots,initSlice)
                             local pos=c.physics.at(r,target.dist)
                             local flight=c.ability.flight(t.pos,pos)
                             local function predicted(e)
-                                local speed=(e.stopped or e.stunned or e.stasis) and 0 or e.speed or 0
+                                local speed=(e.stopped or e.stunned or e.stasis or (e.motionLockUntil or 0)>z.time) and 0 or e.speed or 0
                                 if (e.sludgeUntil or 0)>z.time then speed*=1.8 end
                                 local d=e.dist+speed*flight*(e.reverse and -1 or 1)
                                 if d>=r.length then return nil end
@@ -1269,10 +1300,11 @@ function m.new(c,routes,los,spots,initSlice)
                     if not e.dead then
                         local speed,buffed=c.physics.sludgeSpeed(sludge,e,r,z.time,dt)
                         if buffed then sludgeHits+=1 end
-                        if not e.stopped and not e.stunned and not e.stasis then e.dist=math.clamp(e.dist+speed*dt*(e.reverse and -1 or 1),0,r.length) end
+                        if not e.stopped and not e.stunned and not e.stasis and (e.motionLockUntil or 0)<=z.time then e.dist=math.clamp(e.dist+speed*dt*(e.reverse and -1 or 1),0,r.length) end
                         if e.dist>=r.length then
                             e.dead=true
                             z.lastLeak={type=e.type,hp=e.hp,wave=wi,age=age}
+                            if e.type=="Plague Doctor" then z.bossLeakHP=e.hp end
                             z.loss+=e.hp
                             z.lives-=e.hp
                         else
@@ -1343,7 +1375,7 @@ function m.new(c,routes,los,spots,initSlice)
         end
         local complete=#z.history==maxWave and #z.enemies==0 and #pending==0 and z.lives>0 and unknown==0
         local ledgerError=z.cash-(initialCash+z.income+z.bonuses+(z.refunds or 0)-z.spent)
-        local bossHP=0
+        local bossHP=z.bossLeakHP or 0
         for _,e in ipairs(z.enemies) do if e.type=="Plague Doctor" then bossHP+=e.hp end end
         return {refunds=z.refunds or 0,grenadeCasts=z.grenadeCount or 0,blockedMove=blockedMove,ledgerError=ledgerError,income=z.income,spent=z.spent,bonuses=z.bonuses,remainingHP=z.history[#z.history] and z.history[#z.history].remainingHP or 0,from=1,to=#z.history,targetWave=maxWave,loss=z.loss,lives=z.lives,earlyLoss=z.earlyLoss,cash=z.cash,time=z.time-(live and live.age or 0),history=z.history,moves=z.moves,skips=z.skips,complete=complete,remaining=#z.enemies,unknown=unknown,policy=policy,stress=stress,replayed=cursor-1,reusedWaves=firstWave-1,lastLeak=z.lastLeak,bossHP=bossHP},checkpoints
     end
@@ -1574,7 +1606,7 @@ function m.new(c,routes,los,spots,initSlice)
         local improvedAt=0
         local bestRank=-math.huge
         local function policyKey(p)
-            local fields={"allocator","vectorMode","deadlineMode","contention","siteBias","emergencySpend","reserve","liveWeight","investInterval","skipResidual","hpExponent","saturation","saturationPower","vectorQuery","capitalMode","capitalHorizon","lookAhead","priceExponent","timeWeight","portfolioWait","risk","siteBreadth","fast","earlySkip","skipDelay","querySearch","commitChain","focusType","focusWeight"}
+            local fields={"allocator","vectorMode","batchUpgrades","deadlineMode","contention","siteBias","emergencySpend","reserve","liveWeight","investInterval","skipResidual","hpExponent","saturation","saturationPower","vectorQuery","capitalMode","capitalHorizon","lookAhead","priceExponent","timeWeight","portfolioWait","risk","siteBreadth","fast","earlySkip","skipDelay","querySearch","commitChain","focusType","focusWeight"}
             local key={tostring(p.cancelEarly),tostring(p.grenades),tostring(p.grenadeScale)}
             for w=0,maxWave do
                 local v=settings(p,w)
@@ -1723,7 +1755,7 @@ function m.new(c,routes,los,spots,initSlice)
         -- run as independent policies and preserve full combat verification.
         for i=1,math.min(18,#vectorRoots) do
             local p=table.clone(vectorRoots[i])
-            p.deadlineMode=true p.emergencySpend=true
+            p.deadlineMode=true p.emergencySpend=true p.batchUpgrades=true
             p.contention=({0.025,0.07,0.15})[i%3+1]
             p.commitChain=true
             p.priceExponent=({-0.1,0.05,0.22,0.45})[i%4+1]
@@ -1740,7 +1772,9 @@ function m.new(c,routes,los,spots,initSlice)
             if s.cancel and s.cancel() then return end
             if i>1 and os.clock()-began>=65 then break end
             rootCursor=i
-            if not evaluate(policies[i],i,#policies,"seed") then return end
+            local p=table.clone(policies[i])
+            p.batchUpgrades=true
+            if not evaluate(p,i,#policies,"seed") then return end
             if stopSearch() then break end
         end
         while not stopSearch() do
@@ -1786,6 +1820,7 @@ function m.new(c,routes,los,spots,initSlice)
                 patch.capitalHorizon=({15,22,35,55,80,110})[(i+round)%6+1]
                 if patch.vectorMode then
                     patch.deadlineMode=i%3~=0
+                    patch.batchUpgrades=true
                     patch.contention=({0.025,0.07,0.15})[(round+i)%3+1]
                     patch.siteBias=({0.7,0.9,1,1.1,1.3,1.6})[(round+i)%6+1]
                     patch.emergencySpend=(round+i)%2==0
@@ -1828,6 +1863,7 @@ function m.new(c,routes,los,spots,initSlice)
                 -- Periodic independent restarts break the repeated elite/checkpoint basin.
                 if stagnating and i%3==1 and not patch.deadlineMode then
                     local q=table.clone(vectorRoots[1+((round*17+i*7)%#vectorRoots)])
+                    q.batchUpgrades=true
                     q.repairs=nil q.skipAges={}
                     q.capitalHorizon=15+(round*13+i*11)%90
                     q.lookAhead=2+(round+i)%4
@@ -1868,12 +1904,13 @@ function m.new(c,routes,los,spots,initSlice)
         -- Reuse the checkpoints from the exact successful route replays.
         -- Do not simulate the same winning moves a third time.
         prepared=bestPrepared
-        plan.model="adaptive_v37_deadline_capital"
+        plan.model="adaptive_v38_batch_and_boss_motion"
         plan.searchMode=s.firstVerified and "first_verified" or "optimize"
         plan.reusedVerifiedCheckpoints=prepared~=nil
         plan.repairAttempts=repairAttempts
         plan.rootAttempts=rootCursor
         plan.grenadeModel="shared_catalog_and_live"
+        plan.bossMotionModel="observed_lower_bound_cast_pauses"
         plan.abilityModels={GrenadeLevel1=c.ability.spec("GrenadeLevel1",abilityCatalog.GrenadeLevel1,base.range),GrenadeLevel2=c.ability.spec("GrenadeLevel2",abilityCatalog.GrenadeLevel2,base.range)}
         plan.duplicatePolicies=duplicatePolicies
         plan.duplicateResults=duplicateResults

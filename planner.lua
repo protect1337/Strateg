@@ -459,8 +459,9 @@ function m.new(c)
             end
         end
         if goal.kind=="sell" then
-            -- Only the live geometric sale lane may actually dispose of the tower.
-            return nil,t==nil
+            -- The independent live liquidation lane revalidates actual enemy
+            -- coverage. A predicted sale must not block unrelated purchases.
+            return nil,true
         end
         if goal.kind=="target" then return nil,true,t end
         if goal.live then
