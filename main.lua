@@ -283,10 +283,15 @@ local ok, err = xpcall(function()
                         log.record("decisions", {event="stale_plan",wave=snap.wave,revision=snap.revision,age=now and now.time-snap.time})
                         return
                     end
+                    local liquidation=plan.recommendation.kind=="sell" and plan.recommendation or nil
+                    if purchaseReady and liquidation and executor.run(liquidation,now) then
+                        purchaseReady=false
+                        preferPurchase=false
+                    end
                     if plan.targets then
                         local n=0
                         for _,a in ipairs(plan.targets) do
-                            if (not abilityFocus or a.id~=abilityFocus.id) and (not restoreQuery or a.id~=restoreQuery.id) and executor.target(a,now) then n+=1 end
+                            if (not liquidation or a.id~=liquidation.id) and (not abilityFocus or a.id~=abilityFocus.id) and (not restoreQuery or a.id~=restoreQuery.id) and executor.target(a,now) then n+=1 end
                             if n>=3 then break end
                         end
                     end
@@ -303,7 +308,7 @@ local ok, err = xpcall(function()
                     if restoreQuery then
                         local t=now.towers[restoreQuery.id]
                         if not t or t.query==restoreQuery.priorQuery or now.time>=restoreQuery.deadline then restoreQuery=nil
-                        elseif plan.analysis~="skip" and not executor.queryBusy(t.id) and t.query==restoreQuery.query then
+                        elseif (not liquidation or t.id~=liquidation.id) and plan.analysis~="skip" and not executor.queryBusy(t.id) and t.query==restoreQuery.query then
                             if executor.target({kind="target",id=t.id,query=restoreQuery.priorQuery,reason="grenade_restore"},now) then restoreQuery=nil end
                         end
                     end
@@ -324,7 +329,7 @@ local ok, err = xpcall(function()
                                     log.record("debug",{event="grenade_scan",wave=now.wave,abilities=metrics,candidates=#actions})
                                 end
                                 for _,a in ipairs(actions) do
-                                    if focus and a.id~=focus then continue end
+                                    if liquidation and a.id==liquidation.id or focus and a.id~=focus then continue end
                                     if a.kind=="target" and not abilityFocus and not restoreQuery and plan.analysis~="skip" then
                                         if executor.target(a,now) then
                                             abilityFocus={id=a.id,query=a.query,priorQuery=a.priorQuery,deadline=now.time+1.2}
@@ -348,7 +353,7 @@ local ok, err = xpcall(function()
                             else errorLog("ability_scan",actions) end
                         end
                     end
-                    if purchaseReady and executor.run(plan.recommendation,now) then preferPurchase=false end
+                    if purchaseReady and not liquidation and executor.run(plan.recommendation,now) then preferPurchase=false end
                 end, debug.traceback)
                 if not success then errorLog("planner", problem) end
                 worker = false

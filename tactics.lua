@@ -9,6 +9,32 @@ function m.new(c)
     local cache={}
     local saleCursor=0
     local reachCache={}
+    local abilityCatalog=c.ability.catalog(c.resources)
+    local rangeCache={}
+    local function futureRange(t,all)
+        local range=math.max(t.range or 0,c.ranger.stats(t.path1,t.path2).range)
+        for name,raw in pairs(t.abilities or {}) do
+            local spec=c.ability.spec(name,raw,range)
+            if spec then range=math.max(range,spec.range) end
+        end
+        local key=t.path1*10+t.path2
+        local upper=rangeCache[key]
+        if not upper then
+            upper=0
+            for _,st in ipairs(all) do
+                if st.path1>=t.path1 and st.path2>=t.path2 then
+                    upper=math.max(upper,st.range)
+                    if st.path2>=4 then
+                        local name=st.path2==5 and "GrenadeLevel2" or "GrenadeLevel1"
+                        local spec=c.ability.spec(name,abilityCatalog[name],st.range)
+                        if spec then upper=math.max(upper,spec.range) end
+                    end
+                end
+            end
+            rangeCache[key]=upper
+        end
+        return math.max(range,upper)
+    end
     local function lastReach(r,pos,range)
         local best=-math.huge
         for i=2,#r.points do
@@ -34,11 +60,14 @@ function m.new(c)
         local w=c.forecast.wave(s.wave)
         if not w or s.wave~=#c.economy.config.Waves or not s.waveAge or s.waveAge<w.last+1 then return {} end
         local first={}
+        local padding=2
         local count=0
         for _,e in pairs(s.enemies) do
             local r=routes[e.pathIndex]
             if not r or not e.pathPos or e.reverse then return {} end
-            local d=c.physics.project(r,c.physics.vec(e.pathPos))
+            local pathPos=c.physics.vec(e.pathPos)
+            local d=c.physics.project(r,pathPos)
+            if e.pos then padding=math.max(padding,math.ceil((c.physics.vec(e.pos)-pathPos).Magnitude+1)) end
             -- Retain coverage for delayed children, positional offsets and boss summons.
             local back=e.boss and 24 or 6
             first[r]=math.min(first[r] or math.huge,math.max(0,d-back))
@@ -54,24 +83,28 @@ function m.new(c)
             saleCursor=saleCursor%#ids+1
             local id=ids[saleCursor]
             local t=s.towers[id]
-            if (t.sellValue or 0)<=0 or (t.target and s.enemies[t.target]) or not c.executor.available({kind="sell",id=id}) then continue end
+            if (t.sellValue or 0)<=0 or not c.executor.available({kind="sell",id=id}) then continue end
             local pos=c.physics.vec(t.pos)
-            local range=t.range or 0
-            for _,st in ipairs(all) do
-                if st.path1>=t.path1 and st.path2>=t.path2 then range=math.max(range,st.range) end
-            end
-            local key=string.format("%.3f:%.3f:%.3f:%.2f",pos.X,pos.Y,pos.Z,range)
+            local range=futureRange(t,all)
+            -- A stale CurrentTarget is not evidence of future damage. Keep the
+            -- tower if the actual target is still inside a possible attack/ability radius.
+            local target=t.target and s.enemies[t.target]
+            if target and target.pos and (c.physics.vec(target.pos)-pos).Magnitude<=range+padding then continue end
+            local key=string.format("%.3f:%.3f:%.3f:%.3f",pos.X,pos.Y,pos.Z,range+padding)
             local bounds=reachCache[key]
             if not bounds then
                 bounds={}
-                for _,r in pairs(routes) do bounds[r]=lastReach(r,pos,range+2) end
+                for _,r in pairs(routes) do bounds[r]=lastReach(r,pos,range+padding) end
                 reachCache[key]=bounds
             end
             local useless=true
+            local gap=math.huge
             for r,d in pairs(first) do
-                if (bounds[r] or math.huge)>=d then useless=false break end
+                local bound=bounds[r] or math.huge
+                if bound>=d then useless=false break end
+                gap=math.min(gap,d-bound)
             end
-            if useless then out[#out+1]={kind="sell",id=id,refund=t.sellValue,reason="no_future_geometric_coverage"} end
+            if useless then out[#out+1]={kind="sell",id=id,refund=t.sellValue,reason="no_future_geometric_coverage",range=range,padding=padding,routeGap=gap<math.huge and gap or nil} end
         end
         table.sort(out,function(a,b) return a.refund>b.refund end)
         return out

@@ -828,14 +828,19 @@ function m.new(c)
                 end)
             end
         end
-        -- Independent bounded sale scan; do not wait for the expensive investment search.
-        -- The existing confirmed action dispatcher remains the single authority for spending.
-        if final and s.time-lastSale>=0.25 then
-            local sales=c.tactics.safeSales(s,routes,all,16)
+        -- Guaranteed expired coverage releases capital before ordinary purchases,
+        -- even when the verified plan or final investment chain has a ready move.
+        -- Keep a specifically simulated emergency action ahead of liquidation.
+        local emergencyAction=a and (a.reason=="emergency_intercept" or a.reason=="emergency_upgrade" or a.reason=="emergency_fund")
+        if final and not emergencyAction and s.time-lastSale>=0.10 then
+            local sales=c.tactics.safeSales(s,routes,all,32)
             for _,sale in ipairs(sales) do
-                if not a and valid(sale,s) and (not finalGoal or finalGoal.id~=sale.id) then
+                if valid(sale,s) then
                     a=sale
                     lastSale=s.time
+                    if finalGoal and finalGoal.id==sale.id then finalGoal=nil end
+                    if queued and queued.id==sale.id then queued=nil end
+                    if job and job.kind=="final_invest" then job.cancelled=true end
                     break
                 end
             end

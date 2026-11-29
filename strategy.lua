@@ -1,4 +1,4 @@
-local m={version="adaptive-v32"}
+local m={version="adaptive-v33"}
 
 function m.new(c,routes,los,spots,initSlice)
     local x={}

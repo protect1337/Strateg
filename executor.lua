@@ -64,6 +64,7 @@ function m.new(common, reader, ctx, log)
     end
 
     function x.available(a)
+        if a.kind=="sell" and (pendingAbilities[a.id] or queryPending[a.id] or pending and pending.action.id==a.id) then return false end
         return (a.kind~="ability" or not pendingAbilities[a.id]) and (not blocked[key(a)] or os.clock() >= blocked[key(a)])
     end
 
