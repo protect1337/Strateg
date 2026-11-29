@@ -1,6 +1,6 @@
 local rs = game:GetService("RunService")
 local rep = game:GetService("ReplicatedStorage")
-local base = "https://raw.githubusercontent.com/protect1337/Strateg/dacd2d32db0beb14b025fb2f274f8c99c626759e/"
+local base = "https://raw.githubusercontent.com/protect1337/Strateg/5ffb2c6954105420537be73f71ca9d2b8c08f29e/"
 
 local function load(name)
     local src = game:HttpGet(base .. name .. ".lua")
@@ -30,8 +30,8 @@ local ok, err = xpcall(function()
     ctx.combat.configure(ctx.ability,ctx.resources)
     ctx.forecast = load("forecast").new(ctx)
     ctx.strategy = load("strategy")
-    assert(ctx.strategy.version=="adaptive-v34","strategy version mismatch: "..tostring(ctx.strategy.version))
-    print("[Strateg] adaptive-v34 | turbo preflight | independent liquidation | capital allocation")
+    assert(ctx.strategy.version=="adaptive-v35","strategy version mismatch: "..tostring(ctx.strategy.version))
+    print("[Strateg] adaptive-v35 | factorized capital | simulated sales | bounded search")
     ctx.tactics = load("tactics").new(ctx)
     log.record("forecast", {event = "catalog", waves = ctx.forecast.catalog()})
     local executor = load("executor").new(common, reader, ctx, log)
