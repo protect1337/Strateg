@@ -1,4 +1,4 @@
-local m={version="adaptive-v40"}
+local m={version="adaptive-v41"}
 
 function m.new(c,routes,los,spots,initSlice)
     local x={}
@@ -2118,7 +2118,7 @@ function m.new(c,routes,los,spots,initSlice)
         -- Reuse the checkpoints from the exact successful route replays.
         -- Do not simulate the same winning moves a third time.
         prepared=bestPrepared
-        plan.model="adaptive_v40_verified_refinement"
+        plan.model="adaptive_v41_deadline_rescue"
         plan.beamRuns=beamRuns plan.beamReached=beamReached plan.beamReused=beamReused
         plan.searchMode=s.firstVerified and "first_verified" or "optimize"
         plan.reusedVerifiedCheckpoints=prepared~=nil

@@ -22,7 +22,9 @@ function m.new(c)
         if os.clock()-j.sliceAt>=j.budget then
             j.cpu+=os.clock()-j.sliceAt
             local frame=task.wait()
-            j.budget=frame>0.010 and 0.0003 or frame>0.006 and 0.00045 or 0.00075
+            -- Brief deadline rescue gets a larger, still bounded CPU slice.
+            j.budget=j.shortRescue and (frame>0.012 and 0.0006 or frame>0.008 and 0.001 or 0.0018)
+                or (frame>0.010 and 0.0003 or frame>0.006 and 0.00045 or 0.00075)
             j.sliceAt=os.clock()
         end
         if j.cancelled then error("strateg_cancelled",0) end
@@ -276,7 +278,16 @@ function m.new(c)
         end
         if #urgent==0 then return end
         local h=math.min(66,math.max(5,urgent[1].eta+1))
-        for _,q in ipairs(urgent) do h=math.max(h,math.min(66,q.eta+0.5)) end
+        local nearest=math.huge
+        for _,q in ipairs(urgent) do
+            h=math.max(h,math.min(66,q.eta+0.5))
+            nearest=math.min(nearest,q.eta)
+        end
+        local short=nearest<=12
+        if short then
+            h=math.min(16,math.max(5,nearest+4))
+            if job then job.shortRescue=true job.budget=0.0018 end
+        end
         local sim=table.clone(s)
         sim.runtimeSlice=workSlice
         sim.enemies={}
@@ -291,7 +302,9 @@ function m.new(c)
         local lethal=loss>=s.lives
         local expectedLoss=rollout and rollout.history[s.wave] and rollout.history[s.wave].loss or 0
         local deviation=rollout and rollout.history[s.wave] and s.lives<rollout.history[s.wave].lives-20
-        if not lethal and not (deviation and loss>math.max(10,expectedLoss)) then return nil,baseline end
+        -- Protect HP proactively; do not require a leak to have already occurred.
+        -- On long horizons keep the conservative deviation gate.
+        if not lethal and not ((short or deviation) and baseline.leaks>math.max(10,expectedLoss)) then return nil,baseline end
         local function simulateStep(a)
             if not a then return end
             local v=table.clone(a)
@@ -316,6 +329,135 @@ function m.new(c)
         if not lethal and planLoss<=math.max(10,expectedLoss) then return nil,baseline end
         -- Finish an already accepted affordable purchase chain instead of repeatedly replacing it.
         if queuedAction and queueLoss and queueLoss<loss-0.01 then return nil,baseline end
+        if short then
+            -- Evaluate only commands that can actually be issued now. Every
+            -- trial retains ALL enemies, preserving competition for gun time.
+            -- Don't use a hypothetical instantly completed multi-path chain.
+            local leaks={}
+            for _,q in ipairs(urgent) do
+                local leak=baseline.leaked[q.id]
+                if leak and leak.hp>0 then leaks[#leaks+1]=q end
+            end
+            if #leaks==0 then return nil,baseline end
+            local deadline=s.time+math.min(1.2,nearest/math.max(0.01,s.speed or 1)*0.55)
+            local delay=0.45*(s.speed or 1)
+            local options={}
+            local points={}
+            for _,q in ipairs(leaks) do
+                local row={}
+                for at=delay,math.min(h,q.eta),0.25 do row[#row+1]=c.physics.at(q.r,q.d+q.speed*at) end
+                points[q]=row
+            end
+            local function potential(st,pos,q)
+                local e=q.e
+                if e.air or e.invulnerable or e.noDamage or e.untargetable or e.stasis or (e.stealth and not st.stealthDetection) then return 0 end
+                local resistance=st.ignoreResistance and 0 or ((e.resist or {})[tostring(st.damageType)] or 0)
+                if resistance~=0 then resistance=math.clamp(resistance+(e.resistModifier or 0),0,1) end
+                local cycle=math.max(0.05,st.reload or 1)+(math.max(1,st.burstSize or 1)-1)*math.max(0.05,st.burstInterval or 0)
+                local hit=(st.damage or 0)*(1-resistance)*(1-math.clamp(e.allReduction or 0,0,1))
+                if e.maxDamage and e.maxDamage>=0 then hit=math.min(hit,e.maxDamage) end
+                local seconds=0
+                for _,p in ipairs(points[q]) do
+                    if (p-pos).Magnitude<=st.range and los(pos,p) then seconds+=0.25 end
+                end
+                return hit*math.max(1,st.burstSize or 1)/cycle*seconds
+            end
+            local function rank(a,st,pos,old)
+                local gain=0
+                for _,q in ipairs(leaks) do
+                    local delta=potential(st,pos,q)-(old and potential(old,pos,q) or 0)
+                    gain+=math.min(baseline.leaked[q.id].hp,delta)
+                end
+                if gain>0 then
+                    a.rank=gain/math.max(1,a.price)^0.15
+                    options[#options+1]=a
+                end
+            end
+            -- Don't introduce incompatible upgrades to a previously planned tower.
+            local future={}
+            for i=cursor,#rollout.moves do
+                local a=rollout.moves[i]
+                if a.kind~="sell" and a.kind~="target" and a.pos then
+                    local pos=c.physics.vec(a.pos)
+                    local k=string.format("%.3f:%.3f:%.3f",pos.X,pos.Y,pos.Z)
+                    local prior=future[k]
+                    if not prior then future[k]={pos=pos,path1=a.path1,path2=a.path2}
+                    else prior.path1=math.max(prior.path1,a.path1) prior.path2=math.max(prior.path2,a.path2) end
+                end
+            end
+            for id,t in pairs(s.towers) do
+                workSlice()
+                if os.clock()>=deadline then break end
+                if t.owned and t.type=="Ranger" and not t.stunned and not t.attackDisabled then
+                    local old=c.ranger.stats(t.path1,t.path2)
+                    local pos=c.physics.vec(t.pos)
+                    local f=future[string.format("%.3f:%.3f:%.3f",pos.X,pos.Y,pos.Z)]
+                    for _,st in ipairs(all) do
+                        local da,db=st.path1-t.path1,st.path2-t.path2
+                        local cost=st.cost-old.cost
+                        if da>=0 and db>=0 and (da>0 and db==0 or db>0 and da==0) and cost<=s.cash and cost>0
+                            and (not f or st.path1<=math.max(f.path1,t.path1) and st.path2<=math.max(f.path2,t.path2)) then
+                            local a={kind="upgrade",id=id,path=da>0 and 1 or 2,levels=da+db,price=cost,stats=st,goal={path1=st.path1,path2=st.path2}}
+                            if valid(a,s) then rank(a,st,pos,old) end
+                        end
+                    end
+                end
+            end
+            -- Try legal base placements near predicted leaks if no useful
+            -- upgrade is available. Preserve reserved future grid positions.
+            if #options==0 and s.cash>=base.cost and s.towerCount<(s.towerLimit or 0) and os.clock()<deadline then
+                local rough={}
+                for _,item in ipairs(spots) do
+                    workSlice()
+                    if os.clock()>=deadline then break end
+                    local score=0
+                    for _,q in ipairs(leaks) do
+                        for _,pos in ipairs(points[q]) do
+                            if (pos-item.pos).Magnitude<=base.range then score+=1 end
+                        end
+                    end
+                    if score>0 then rough[#rough+1]={pos=item.pos,score=score} end
+                end
+                table.sort(rough,function(a,b) return a.score>b.score end)
+                local checked=0
+                for _,item in ipairs(rough) do
+                    workSlice()
+                    if os.clock()>=deadline or checked>=6 then break end
+                    local conflict=false
+                    for _,f in pairs(future) do
+                        local dist=(f.pos-item.pos).Magnitude
+                        if dist>0.1 and dist<3.01 then conflict=true break end
+                    end
+                    local a={kind="place",pos=item.pos,price=base.cost,stats=base}
+                    if not conflict and valid(a,s) then
+                        checked+=1
+                        rank(a,base,item.pos,nil)
+                    end
+                end
+            end
+            table.sort(options,function(a,b) return a.rank>b.rank end)
+            local best,remaining=nil,planLoss
+            local tested=0
+            for i=1,math.min(4,#options) do
+                if os.clock()>=deadline then break end
+                local a=options[i]
+                local trial=table.clone(a)
+                trial.at=delay
+                local r=c.combat.run(sim,routes,c.physics,los,trial,h)
+                tested+=1
+                local after=r.leaks+r.unknown
+                if after<remaining-0.01 then best,remaining=a,after end
+                if remaining<=0.01 then break end
+            end
+            baseline.shortRescue={horizon=h,nearest=nearest,options=#options,tested=tested,elapsed=os.clock()-s.time,loss=loss,after=remaining}
+            if best and os.clock()-s.time<nearest/math.max(0.01,s.speed or 1) then
+                best.reason=best.kind=="upgrade" and "emergency_upgrade" or "emergency_intercept"
+                best.predictedLoss=remaining
+                baseline.rescueLoss=remaining
+                return pack(best),baseline
+            end
+            return nil,baseline
+        end
         local budget=s.cash
         local sales={}
         for id,t in pairs(s.towers) do
@@ -698,7 +840,8 @@ function m.new(c)
         local result=finished
         finished=nil
         if result then
-            local ttl=result.kind=="skip" and 8 or result.kind=="emergency" and 4 or result.kind=="final_invest" and 5 or 2
+            local shortRescue=result.kind=="emergency" and result.result and result.result.baseline and result.result.baseline.shortRescue
+            local ttl=shortRescue and math.min(1.5,shortRescue.nearest/math.max(0.01,s.speed or 1)) or result.kind=="skip" and 8 or result.kind=="emergency" and 4 or result.kind=="final_invest" and 5 or 2
             local fresh=(sameDefense(result.s,s,result.kind=="emergency") or result.kind=="final_invest" and final and result.s.wave==s.wave and result.s.map==s.map and s.lives>=result.s.lives) and s.time-result.s.time<=ttl
             if result.error then errorMessage=result.error
             elseif fresh and result.result then
@@ -770,12 +913,12 @@ function m.new(c)
             if final and not finalGoal and #ts>0 and s.cash>=base.cost and s.time-lastFinalSpend>=0.5 then
                 lastFinalSpend=s.time
                 launch("final_invest",s,function() return finalInvestment(s,ts) end)
-            elseif urgent and s.time-lastEmergency>=1 and (emergencyKey~=lastEmergencyKey or s.time-lastEmergency>=2) then
+            elseif urgent and s.time-lastEmergency>=(nearest<=12 and 0.35 or 1) and (emergencyKey~=lastEmergencyKey or s.time-lastEmergency>=(nearest<=12 and 0.65 or 2)) then
                 lastEmergency=s.time lastEmergencyKey=emergencyKey
                 launch("emergency",s,function()
                     local action,b,goal,sold=emergency(s,ts,plannedAction,queuedAction)
                     local targetActions
-                    if not action and not plannedAction and not queuedAction and s.wave>=12 and b and b.leaks+b.unknown>=s.lives then
+                    if not action and not plannedAction and not queuedAction and s.wave>=12 and b and not b.shortRescue and b.leaks+b.unknown>=s.lives then
                         local options=c.tactics.target(s,ts,los,workSlice)
                         if options and options[1] then
                             local sim=table.clone(s)
