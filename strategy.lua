@@ -1,4 +1,4 @@
-local m={version="adaptive-v33"}
+local m={version="adaptive-v34"}
 
 function m.new(c,routes,los,spots,initSlice)
     local x={}
@@ -190,6 +190,19 @@ function m.new(c,routes,los,spots,initSlice)
     -- No level, upgrade branch, or tower-count target is a policy parameter.
     for i=1,36 do
         policies[i]={allocator=5,grenades=true,capitalHorizon=({18,30,50,75})[(i-1)%4+1],lookAhead=({2,3,5})[(i-1)%3+1],priceExponent=({0.35,0.65,0.9})[(i-1)%3+1],timeWeight=({0.15,0.4,0.75})[(math.floor((i-1)/3))%3+1],portfolioWait=({1,1.3,1.7})[(math.floor((i-1)/4))%3+1],risk=({0.85,1,1.2})[(i-1)%3+1],siteBreadth=({4,6,8})[(i-1)%3+1],querySearch=i%4~=0,commitChain=i%3~=0,fast=i%3~=1,earlySkip=false,skipDelay=({0,3,8,15})[(i-1)%4+1]}
+    end
+    -- Independent capital-allocation starts: explore complete investments
+    -- with different cost sensitivity, not a preferred tower tier or branch.
+    for i=1,3 do
+        local p=table.clone(policies[i])
+        p.capitalMode=true
+        p.capitalHorizon=({45,70,95})[i]
+        p.lookAhead=({3,4,5})[i]
+        p.priceExponent=({0.10,0.25,0.55})[i]
+        p.portfolioWait=1.05
+        p.siteBreadth=8
+        p.querySearch=true p.commitChain=true p.fast=false
+        table.insert(policies,i,p)
     end
     local dt=0.05
     local earlyLimit=cfg.StartingLives*0.10
@@ -659,20 +672,23 @@ function m.new(c,routes,los,spots,initSlice)
                 pause()
                 local current,futureValue,norm,early=0,0,0,0
                 for _,q in ipairs(urgent) do
-                    local oldD,newD
+                    local oldNow=old and liveDamage(old,oldP,q.e,0,oldMode) or 0
+                    local oldAfter=old and math.min(oldNow,liveDamage(old,oldP,q.e,delay,oldMode)) or 0
+                    local oldBefore=oldNow-oldAfter
+                    local newD
                     if coarse then
                         local a,b=impact(st,p,q.e,delay)
                         newD=(a or 0)+(b or 0)
-                        oldD=0
-                        if old then local x,y=impact(old,oldP,q.e,delay) oldD=(x or 0)+(y or 0) end
                     else
-                        oldD=old and liveDamage(old,oldP,q.e,delay,oldMode) or 0
                         newD=liveDamage(st,p,q.e,delay,mode)
                     end
-                    local residual=math.max(0,q.demand-math.max(0,q.covered-oldD))
+                    -- Existing defense remains active until the upgrade; compare
+                    -- both alternatives against the same full-horizon baseline.
+                    local residual=math.max(0,q.demand-math.max(0,q.covered-oldNow))
+                    local marginal=math.min(residual,oldBefore+newD)-math.min(residual,oldNow)
                     local focus=opt.focusType==q.e.type and (opt.focusWeight or 1) or 1
-                    current+=(math.min(residual,newD)-math.min(residual,oldD))*q.weight*focus
-                    if final then early+=math.max(0,newD-oldD)*0.02/math.max(1,q.eta) end
+                    current+=marginal*q.weight*focus
+                    if final then early+=math.max(0,marginal)*0.02/math.max(1,q.eta) end
                 end
                 for i,g in ipairs(future) do
                     local oldD,oldEarly=0,0
@@ -682,13 +698,14 @@ function m.new(c,routes,los,spots,initSlice)
                     local residual=math.max(0,g.demand-math.max(0,portfolio[i]-oldD))
                     local focus=opt.focusType==g.e.type and (opt.focusWeight or 1) or 1
                     futureValue+=g.weight*focus*(math.min(residual,newD)-math.min(residual,oldD))*available/math.max(1,g.n*g.fraction)^0.65
-                    early+=g.weight*(math.min(g.demand,newEarly)-math.min(g.demand,oldEarly))*available/math.max(1,g.n*g.fraction)^0.65
+                    early+=g.weight*(math.min(residual,newEarly)-math.min(residual,oldEarly))*available/math.max(1,g.n*g.fraction)^0.65
                     norm+=g.weight
                 end
                 return current/math.max(1,#urgent)+futureValue/math.max(1,norm)+early/math.max(1,norm)*(opt.timeWeight or 0.4)
             end
             local chosen,waiting
             local shortlistNow,shortlistWait={},{}
+            local upgradeNow,upgradeWait={},{}
             local function retainCandidate(list,item)
                 local at=#list+1
                 for i,v in ipairs(list) do if item.rank>v.rank then at=i break end end
@@ -714,8 +731,9 @@ function m.new(c,routes,los,spots,initSlice)
                 -- A positive optimistic score is enough to qualify.
                 if rank<=0 then return end
                 local item={v=v,pos=pos,step=step,goal=goal,rank=rank,wait=wait,query=oldMode,benefit=benefit,delay=delay,factor=factor,profile=prof}
-                if cost<=z.cash and price<=z.cash then retainCandidate(shortlistNow,item)
-                else retainCandidate(shortlistWait,item) end
+                if cost<=z.cash and price<=z.cash then
+                    retainCandidate(opt.capitalMode and v and upgradeNow or shortlistNow,item)
+                else retainCandidate(opt.capitalMode and v and upgradeWait or shortlistWait,item) end
             end
             for _,v in ipairs(z.towers) do
                 pause()
@@ -802,6 +820,12 @@ function m.new(c,routes,los,spots,initSlice)
             end
             chosen=refine(shortlistNow)
             waiting=refine(shortlistWait)
+            if opt.capitalMode then
+                local u=refine(upgradeNow)
+                local w=refine(upgradeWait)
+                if u and (not chosen or u.rank>chosen.rank) then chosen=u end
+                if w and (not waiting or w.rank>waiting.rank) then waiting=w end
+            end
             local choice=chosen
             local threatened=danger>(opt.risk or 1)
             if waiting and chosen and not final and not threatened and waiting.rank>chosen.rank*(opt.portfolioWait or 1.3) and waiting.wait<horizon*0.45 then choice=nil end
@@ -1438,7 +1462,7 @@ function m.new(c,routes,los,spots,initSlice)
         local improvedAt=0
         local bestRank=-math.huge
         local function policyKey(p)
-            local fields={"allocator","capitalHorizon","lookAhead","priceExponent","timeWeight","portfolioWait","risk","siteBreadth","fast","earlySkip","skipDelay","querySearch","commitChain","focusType","focusWeight"}
+            local fields={"allocator","capitalMode","capitalHorizon","lookAhead","priceExponent","timeWeight","portfolioWait","risk","siteBreadth","fast","earlySkip","skipDelay","querySearch","commitChain","focusType","focusWeight"}
             local key={tostring(p.cancelEarly),tostring(p.grenades),tostring(p.grenadeScale)}
             for w=0,maxWave do
                 local v=settings(p,w)
@@ -1691,7 +1715,7 @@ function m.new(c,routes,los,spots,initSlice)
         -- Reuse the checkpoints from the exact successful route replays.
         -- Do not simulate the same winning moves a third time.
         prepared=bestPrepared
-        plan.model="adaptive_v32_turbo_first_verified"
+        plan.model="adaptive_v34_capital_lanes"
         plan.searchMode=s.firstVerified and "first_verified" or "optimize"
         plan.reusedVerifiedCheckpoints=prepared~=nil
         plan.repairAttempts=repairAttempts

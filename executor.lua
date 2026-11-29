@@ -25,6 +25,9 @@ function m.new(common, reader, ctx, log)
     end)
     local canVote = false
     local pending
+    -- Purchases share one confirmed cash ledger; sales have independent
+    -- per-tower locks and never reserve or pre-credit the refund.
+    local pendingSales={}
     local pendingSkip
     local pendingAbilities={}
     local nextAbilityAt=0
@@ -64,6 +67,7 @@ function m.new(common, reader, ctx, log)
     end
 
     function x.available(a)
+        if a.id and pendingSales[a.id] then return false end
         if a.kind=="sell" and (pendingAbilities[a.id] or queryPending[a.id] or pending and pending.action.id==a.id) then return false end
         return (a.kind~="ability" or not pendingAbilities[a.id]) and (not blocked[key(a)] or os.clock() >= blocked[key(a)])
     end
@@ -90,6 +94,7 @@ function m.new(common, reader, ctx, log)
             pending = nil
             pendingSkip = nil
             table.clear(pendingAbilities)
+            table.clear(pendingSales)
             return false
         end
         if pendingSkip then
@@ -111,6 +116,15 @@ function m.new(common, reader, ctx, log)
             elseif not t or os.clock()>=p.deadline then
                 report(p.action,"failed",not t and "ability_tower_missing" or "ability_confirmation_timeout")
                 pendingAbilities[id]=nil
+            end
+        end
+        for id,p in pairs(pendingSales) do
+            if not s.towers[id] then
+                report(p.action,"confirmed")
+                pendingSales[id]=nil
+            elseif os.clock()>=p.deadline then
+                report(p.action,"failed","sale_confirmation_timeout")
+                pendingSales[id]=nil
             end
         end
         if pending then
@@ -135,8 +149,8 @@ function m.new(common, reader, ctx, log)
             if confirmed then
                 report(a, a.kind=="ability" and "observed" or "confirmed", a.kind=="ability" and "client_cooldown_changed" or nil)
                 pending = nil
-            elseif os.clock() >= pending.deadline then
-                report(a, "failed", "confirmation_timeout")
+            elseif not pending.inflight and os.clock() >= pending.deadline then
+                report(a, "failed", pending.rejectReason or "confirmation_timeout")
                 pending = nil
             end
         end
@@ -145,14 +159,14 @@ function m.new(common, reader, ctx, log)
 
     function x.skipConfirmed(wi) return confirmedSkipWave==wi end
     function x.queryBusy(id) return queryPending[id]~=nil end
-    function x.abilityBusy(id) return pendingAbilities[id]~=nil or pending and pending.action.id==id end
+    function x.abilityBusy(id) return pendingSales[id]~=nil or pendingAbilities[id]~=nil or pending and pending.action.id==id end
 
     function x.canSkip(s)
-        return canVote and not pendingSkip and votedWave ~= s.wave
+        return canVote and not pendingSkip and next(pendingSales)==nil and votedWave ~= s.wave
     end
 
     function x.target(a,s)
-        if not allowed(s) or not a or (s.wave<12 and a.reason~="grenade_retarget" and a.reason~="grenade_restore" and a.reason~="verified_query") or queryPending[a.id] or pendingAbilities[a.id] or pending and pending.action.id==a.id or os.clock()-(queryTime[a.id] or -math.huge)<((a.reason=="grenade_restore" or a.reason=="verified_query") and 0.3 or 2) then return false end
+        if not allowed(s) or not a or (s.wave<12 and a.reason~="grenade_retarget" and a.reason~="grenade_restore" and a.reason~="verified_query") or queryPending[a.id] or pendingSales[a.id] or pendingAbilities[a.id] or pending and pending.action.id==a.id or os.clock()-(queryTime[a.id] or -math.huge)<((a.reason=="grenade_restore" or a.reason=="verified_query") and 0.3 or 2) then return false end
         local t=tower(a.id)
         if not t or t.CustomQueryOptions or type(a.query)~="number" or a.query%1~=0 or a.query<0 or a.query>3 or t.QueryTypeIndex==a.query then return false end
         local ok=pcall(function()
@@ -174,6 +188,8 @@ function m.new(common, reader, ctx, log)
         local ready=x.ready(s)
         if a.kind=="ability" then
             if x.abilityBusy(a.id) or os.clock()<nextAbilityAt then return false end
+        elseif a.kind=="sell" then
+            if not x.available(a) then return false end
         elseif not ready or a.id and pendingAbilities[a.id] then return false end
         if a.kind=="sell" and (s.wave<12 or pendingSkip) or a.kind=="skip" and s.wave<1 then return false end
         local player = pc.GetLocalPlayerWrapper()
@@ -190,7 +206,8 @@ function m.new(common, reader, ctx, log)
                 if not ctx.placementHandler.Check(pos, cfg, ctx.team.GetLocalPlayerTeamIndex()) then return false, "invalid_placement" end
                 p.ids = {}
                 for id in pairs(s.towers) do p.ids[id] = true end
-                return not not place:InvokeServer(os.clock(), "Ranger", pos, 0), "placement_rejected"
+                p.placePos=pos
+                return true
             elseif a.kind == "upgrade" then
                 if not t then return false, "tower_missing" end
                 local l = t.LevelHandler
@@ -237,14 +254,35 @@ function m.new(common, reader, ctx, log)
             end
             return false, "unknown_action"
         end)
-        if a.kind=="ability" then nextAbilityAt=os.clock()+0.06 else nextAt=os.clock()+0.06 end
+        if a.kind=="ability" then nextAbilityAt=os.clock()+0.06
+        elseif a.kind~="sell" then nextAt=os.clock()+0.06 end
         if not ok or not accepted then
             report(a, "failed", tostring(ok and reason or accepted))
             return false
         end
         p.deadline = os.clock() + (a.kind=="ability" and 1.0 or a.kind=="upgrade" and 1.5 or 5)
-        if a.kind=="skip" then pendingSkip=p elseif a.kind=="ability" then pendingAbilities[a.id]=p else pending=p end
-        report(a, "sent")
+        if a.kind=="skip" then pendingSkip=p
+        elseif a.kind=="ability" then pendingAbilities[a.id]=p
+        elseif a.kind=="sell" then pendingSales[a.id]=p
+        else pending=p end
+        if a.kind=="place" then
+            -- Lock the spending lane before a yielding RemoteFunction call.
+            -- Other towers' sales, targeting and abilities continue meanwhile.
+            p.inflight=true
+            report(a,"sent")
+            task.spawn(function()
+                local success,accepted=pcall(function()
+                    return place:InvokeServer(os.clock(),"Ranger",p.placePos,0)
+                end)
+                p.inflight=false
+                if not success or not accepted then
+                    p.rejectReason=success and "placement_rejected" or tostring(accepted)
+                    p.deadline=os.clock()+0.5
+                else
+                    p.deadline=os.clock()+5
+                end
+            end)
+        else report(a,"sent") end
         return true
     end
 

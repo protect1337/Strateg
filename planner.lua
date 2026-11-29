@@ -649,7 +649,7 @@ function m.new(c)
         while cursor<=#rollout.moves do
             local goal=rollout.moves[cursor]
             if goal.kind=="target" and (goal.wave>s.wave or goal.wave==s.wave and (not s.waveAge or s.waveAge+0.15<(goal.age or 0))) then planned=true break end
-            if final and not goal.finalChain and goal.kind~="target" then goal=table.clone(goal) goal.live=true end
+            if final and goal.kind~="target" then goal=table.clone(goal) goal.live=true end
             local v,done,t=follow(s,goal,ts)
             if done then
                 if t and goal.query~=nil then desiredQueries[t.id]=goal.query end
@@ -828,29 +828,29 @@ function m.new(c)
                 end)
             end
         end
-        -- Guaranteed expired coverage releases capital before ordinary purchases,
-        -- even when the verified plan or final investment chain has a ready move.
-        -- Keep a specifically simulated emergency action ahead of liquidation.
+        -- Liquidation is a separate lane. A purchase can proceed from observed
+        -- cash while independent expired towers are being sold.
+        local sales={}
         local emergencyAction=a and (a.reason=="emergency_intercept" or a.reason=="emergency_upgrade" or a.reason=="emergency_fund")
-        if final and not emergencyAction and s.time-lastSale>=0.10 then
-            local sales=c.tactics.safeSales(s,routes,all,32)
-            for _,sale in ipairs(sales) do
-                if valid(sale,s) then
-                    a=sale
-                    lastSale=s.time
+        if final and s.time-lastSale>=0.10 then
+            local candidates=c.tactics.safeSales(s,routes,all,32)
+            for _,sale in ipairs(candidates) do
+                if valid(sale,s) and not (emergencyAction and a.id==sale.id) then
+                    sales[#sales+1]=sale
                     if finalGoal and finalGoal.id==sale.id then finalGoal=nil end
                     if queued and queued.id==sale.id then queued=nil end
-                    if job and job.kind=="final_invest" then job.cancelled=true end
-                    break
+                    if a and a.id==sale.id then a=nil end
+                    if #sales>=8 then break end
                 end
             end
+            if #sales>0 then lastSale=s.time end
         end
         local top={}
         for i=1,math.min(3,#ts) do
             local q=ts[i]
             top[i]={id=q.id,type=q.e.type,hp=q.e.hp,eta=q.eta,etaReal=q.eta/math.max(0.01,s.speed or 1),dist=q.d,boss=q.e.boss}
         end
-        return {wave=s.wave,revision=s.revision,threats=top,baseline=baseline,recommendation=a or {kind="hold",reason=urgent and "emergency_search" or planned and "saving_for_verified_move" or "no_affordable_useful_action",cash=s.cash,move=planned and cursor or nil},skip=skip,mode="auto",targets=targets,emergency=urgent,analysis=job and job.kind or result and result.kind,analysisMs=result and result.cpu,analysisWall=result and result.wall,analysisError=errorMessage,move=cursor,plannedGrenadeCasts=rollout.history[s.wave] and rollout.history[s.wave].grenadeCasts,plannedWaveLoss=rollout.history[s.wave] and rollout.history[s.wave].loss,plannedWaveHP=rollout.history[s.wave] and rollout.history[s.wave].lives}
+        return {wave=s.wave,revision=s.revision,threats=top,baseline=baseline,recommendation=a or {kind="hold",reason=urgent and "emergency_search" or planned and "saving_for_verified_move" or "no_affordable_useful_action",cash=s.cash,move=planned and cursor or nil},skip=skip,mode="auto",targets=targets,sales=sales,emergency=urgent,analysis=job and job.kind or result and result.kind,analysisMs=result and result.cpu,analysisWall=result and result.wall,analysisError=errorMessage,move=cursor,plannedGrenadeCasts=rollout.history[s.wave] and rollout.history[s.wave].grenadeCasts,plannedWaveLoss=rollout.history[s.wave] and rollout.history[s.wave].loss,plannedWaveHP=rollout.history[s.wave] and rollout.history[s.wave].lives}
     end
     return x
 end
