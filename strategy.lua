@@ -1,4 +1,4 @@
-local m={version="adaptive-v39"}
+local m={version="adaptive-v40"}
 
 function m.new(c,routes,los,spots,initSlice)
     local x={}
@@ -1105,6 +1105,7 @@ function m.new(c,routes,los,spots,initSlice)
                 while event<=#w.events and w.events[event].at<=live.age do event+=1 end
             end
             local lossBefore=z.loss
+            local leakByType={}
             local grenadeBefore=z.grenadeCount or 0
             local skipped=false
             local limit=math.max(w.last or 0,cfg.Waves[wi].CustomWaveTime or 60)
@@ -1305,6 +1306,7 @@ function m.new(c,routes,los,spots,initSlice)
                         if e.dist>=r.length then
                             e.dead=true
                             z.lastLeak={type=e.type,hp=e.hp,wave=wi,age=age}
+                            leakByType[e.type]=(leakByType[e.type] or 0)+e.hp
                             if e.type=="Plague Doctor" then z.bossLeakHP=e.hp end
                             z.loss+=e.hp
                             z.lives-=e.hp
@@ -1368,7 +1370,7 @@ function m.new(c,routes,los,spots,initSlice)
                 local k=tostring(t.st.path1).."-"..tostring(t.st.path2)
                 levels[k]=(levels[k] or 0)+1
             end
-            z.history[#z.history+1]={wave=wi,coverageBudget=z.coverageWave==wi and z.coverageBudget or nil,grenadeCasts=(z.grenadeCount or 0)-grenadeBefore,skipped=skipped,maxed=maxed,detectors=detectors,levels=levels,loss=delta,lives=z.lives,cash=z.cash,towers=#z.towers,time=z.time-start,remaining=#z.enemies,remainingHP=remainingHP,income=z.income,spent=z.spent,bonuses=z.bonuses,hpDamage=hpDamage,shieldDamage=shieldDamage,paidDamage=paidDamage,sludgeHits=sludgeHits}
+            z.history[#z.history+1]={wave=wi,coverageBudget=z.coverageWave==wi and z.coverageBudget or nil,grenadeCasts=(z.grenadeCount or 0)-grenadeBefore,skipped=skipped,maxed=maxed,detectors=detectors,levels=levels,loss=delta,leakByType=leakByType,lives=z.lives,cash=z.cash,towers=#z.towers,time=z.time-start,remaining=#z.enemies,remainingHP=remainingHP,income=z.income,spent=z.spent,bonuses=z.bonuses,hpDamage=hpDamage,shieldDamage=shieldDamage,paidDamage=paidDamage,sludgeHits=sludgeHits}
             if z.lives>0 and unknown==0 then checkpoint(wi) end
             if notify then notify(wi,z) end
             if z.lives<=0 or unknown>0 then break end
@@ -1597,6 +1599,9 @@ function m.new(c,routes,los,spots,initSlice)
         for k,r in pairs(routes) do if not short or r.length<short then idx,short=k,r.length end end
         if not idx then return end
         local best,failed,bestPrepared
+        local bestSearchNode
+        local refining=false
+        local refinementTimeLimit
         local pool={}
         local signatures={}
         local policySeen={}
@@ -1744,9 +1749,17 @@ function m.new(c,routes,los,spots,initSlice)
                     if not firstWinAt then firstWinAt=os.clock() firstWinAttempt=attempts end
                     local rank=robustTime+(cfg.StartingLives-worst)*2.5+robustEarly*2+#v.moves*0.001
                     candidate.selectionScore=rank
-                    if not best or rank<best.selectionScore or rank==best.selectionScore and worst>best.routeLives then
+                    local improves=not best or rank<best.selectionScore or rank==best.selectionScore and worst>best.routeLives
+                    -- Keep the already verified plan unless the alternative is
+                    -- at least as healthy and does not sacrifice excessive time.
+                    if refining and best then
+                        improves=worst>=best.routeLives-0.01 and robustTime<=refinementTimeLimit
+                            and (worst>best.routeLives+0.01 or robustTime<best.time-0.05)
+                    end
+                    if improves then
                         best=candidate
                         bestPrepared={moves=candidate.moves,routes=verifiedRoutes}
+                        bestSearchNode={p=policy,v=v,checkpoints=checkpoints}
                     end
                 end
             end
@@ -2020,12 +2033,92 @@ function m.new(c,routes,los,spots,initSlice)
             if tested==0 and not best then continue end
             if s.runtimeSlice then s.runtimeSlice() else task.wait(0.1) end
         end
+        -- Preserve the first fully replayed winner. Spend only a short,
+        -- separate budget on its weakest wave, not on unrelated restarts.
+        local initialWinner=assert(best,"search ended without a validated plan")
+        local firstWinnerLives,firstWinnerTime=initialWinner.routeLives,initialWinner.time
+        local refinementRuns=0
+        local refinementBegan=os.clock()
+        local refinementAccepted=0
+        local refinementLimit=math.min(8,math.max(0,90-(refinementBegan-began)))
+        refinementTimeLimit=firstWinnerTime+math.min(30,firstWinnerTime*0.035)
+        refining=true
+        for k=1,8 do
+            if not bestSearchNode or os.clock()-refinementBegan>=refinementLimit then break end
+            if s.cancel and s.cancel() then return end
+            if best.routeLives>=cfg.StartingLives-0.01 and best.time<=720 then break end
+            local parent=bestSearchNode
+            local worstWave,worstLoss=1,0
+            local focusType,focusLoss=nil,0
+            for _,w in ipairs(parent.v.history) do
+                if w.loss>worstLoss then worstWave,worstLoss=w.wave,w.loss end
+            end
+            local h=parent.v.history[worstWave]
+            if h then
+                for name,amount in pairs(h.leakByType or {}) do
+                    if amount>focusLoss then focusType,focusLoss=name,amount end
+                end
+            end
+            local p=table.clone(parent.p)
+            p.repairs=table.clone(parent.p.repairs or {})
+            p.skipAges=table.clone(parent.p.skipAges or {})
+            local from,to
+            if worstLoss>0 then
+                from=math.max(0,worstWave-({1,2,3,2,4,1,3,2})[k])
+                to=worstWave
+                for wi=from,to do
+                    local patch=table.clone(settings(parent.p,wi))
+                    patch.repairs=nil patch.skipAges=nil
+                    patch.from=wi patch.to=wi
+                    patch.vectorMode=true patch.batchUpgrades=true
+                    patch.throughputMode=true
+                    patch.focusType=focusType
+                    patch.focusWeight=({2,3.5,2.5,4,2,3,5,2.5})[k]
+                    patch.liveWeight=math.max(patch.liveWeight or 0,({0.7,1.15,0.5,1.4,0.9,1.2,0.8,1.5})[k])
+                    patch.timeWeight=math.max(patch.timeWeight or 0,({0.4,0.7,1.1,0.6,1.6,0.8,0.5,1.2})[k])
+                    patch.priceExponent=({0.05,0.25,0.4,0.0,0.15,0.35,-0.05,0.2})[k]
+                    patch.reserve=({4,0,8,2,12,0,6,2})[k]
+                    patch.portfolioWait=({1.1,1.5,1.0,1.2,0.95,1.3,1.05,1.4})[k]
+                    patch.deadlineMode=k==2 or k==4 or k==6
+                    patch.emergencySpend=patch.deadlineMode
+                    patch.urgentRisk=0.55
+                    patch.commitChain=true
+                    patch.fast=false
+                    patch.branchPick=nil patch.branchStart=nil
+                    p.repairs[#p.repairs+1]=patch
+                    if wi>=1 and wi<maxWave then p.skipAges[wi]=-1 end
+                end
+            else
+                -- Once HP is full, try a conservative earlier skip on a
+                -- measured slow wave. Replay still checks the entire match.
+                local slow=-math.huge
+                for _,w in ipairs(parent.v.history) do
+                    if w.wave<maxWave and not cfg.Waves[w.wave].SkipWaveDisabled then
+                        local forecast=c.forecast.wave(w.wave)
+                        local slack=w.time-math.max(20.25,forecast.last+1)
+                        if slack>slow then worstWave,slow=w.wave,slack end
+                    end
+                end
+                if slow<=1 then break end
+                from=worstWave to=worstWave
+                local w=c.forecast.wave(worstWave)
+                p.skipAges[worstWave]=math.max(20.25,w.last+1,parent.v.history[worstWave].time-({4,8,12,16,6,10,14,18})[k])
+            end
+            local previous=best
+            refinementRuns+=1
+            if not evaluate(p,k,8,string.format("winner refine | wave %d | revise %d-%d",worstWave,from,to),parent) then return end
+            if best~=previous then refinementAccepted+=1 end
+        end
+        refining=false
         local plan=assert(best,"search ended without a validated plan")
+        plan.firstWinnerLives=firstWinnerLives plan.firstWinnerTime=firstWinnerTime
+        plan.refinementRuns=refinementRuns plan.refinementAccepted=refinementAccepted
+        plan.refinementSeconds=os.clock()-refinementBegan
         plan.ready=true
         -- Reuse the checkpoints from the exact successful route replays.
         -- Do not simulate the same winning moves a third time.
         prepared=bestPrepared
-        plan.model="adaptive_v39_wave_beam"
+        plan.model="adaptive_v40_verified_refinement"
         plan.beamRuns=beamRuns plan.beamReached=beamReached plan.beamReused=beamReused
         plan.searchMode=s.firstVerified and "first_verified" or "optimize"
         plan.reusedVerifiedCheckpoints=prepared~=nil

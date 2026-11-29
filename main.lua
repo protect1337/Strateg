@@ -201,6 +201,9 @@ local ok, err = xpcall(function()
                             if plan and now and now.voting and now.map == snap.map and now.playerCount == 1 then
                                 log.record("forecast",{event="preflight",map=snap.map,rollout=plan})
                                 if plan.beamRuns then print(string.format("[Strateg] beam summary | %d branches | reached %d/%d | reused %d wave-prefixes",plan.beamRuns,plan.beamReached or 0,#ctx.economy.config.Waves,plan.beamReused or 0)) end
+                                if plan.refinementRuns then
+                                    print(string.format("[Strateg] winner refinement | %d attempts | accepted %d | %.2fs | HP %.1f -> %.1f | game %.1fs -> %.1fs",plan.refinementRuns,plan.refinementAccepted or 0,plan.refinementSeconds or 0,plan.firstWinnerLives or 0,plan.routeLives or 0,plan.firstWinnerTime or 0,plan.time or 0))
+                                end
                                 local perf=plan.preflightPerformance
                                 if perf then print(string.format("[Strateg] preflight CPU %.2fs | peak slice %.2fms | yields %d",perf.cpuSeconds,perf.peakSliceMs,perf.yields)) end
                                 if not plan.ready or plan.to~=#ctx.economy.config.Waves then

@@ -150,6 +150,14 @@ function m.new(common, reader, ctx, log)
                 report(a, a.kind=="ability" and "observed" or "confirmed", a.kind=="ability" and "client_cooldown_changed" or nil)
                 pending = nil
             elseif not pending.inflight and os.clock() >= pending.deadline then
+                -- Record what the client actually saw; a timeout alone does
+                -- not prove a server rejection or a failed purchase.
+                if a.kind=="upgrade" then
+                    log.record("debug",{event="upgrade_confirmation",status="timeout",id=a.id,path=a.path,
+                        levelBefore=pending.level,expectedLevel=pending.level+(pending.levels or 1),
+                        observedLevel=t and (a.path==1 and t.path1 or t.path2),cashBefore=pending.cashBefore,
+                        cashAfter=s.cash,elapsed=os.clock()-(pending.sentAt or os.clock()),wave=s.wave})
+                end
                 report(a, "failed", pending.rejectReason or "confirmation_timeout")
                 pending = nil
             end
@@ -196,7 +204,7 @@ function m.new(common, reader, ctx, log)
         if not player or not player.Stats then return false end
         local stats = player.Stats
         local t = a.id and tower(a.id)
-        local p = {action = a, wave = s.wave, deadline = os.clock() + 5}
+        local p = {action = a, wave = s.wave, deadline = os.clock() + 5, cashBefore=s.cash,sentAt=os.clock()}
         local ok, accepted, reason = pcall(function()
             if a.kind == "place" then
                 local cfg = ctx.ranger.config
@@ -213,8 +221,15 @@ function m.new(common, reader, ctx, log)
                 local l = t.LevelHandler
                 if t:IsRebuilding() or t:IsReviving() or not t.AbilityHandler:CanUpgrade() then return false, "tower_busy" end
                 p.level = l:GetLevelOnPath(a.path)
+                local seen=s.towers[a.id]
+                local requested=(seen and (a.path==1 and seen.path1 or seen.path2) or p.level)+(a.levels or 1)
+                if a.goal then requested=math.min(requested,(a.path==1 and a.goal.path1 or a.goal.path2) or requested) end
+                if p.level>=requested then
+                    p.already=true
+                    return true
+                end
                 if p.level >= l:GetMaxPossibleLevel(a.path) then return false, "path_locked" end
-                local levels = math.clamp(a.levels or 1, 1, l:GetMaxPossibleLevel(a.path)-p.level)
+                local levels = math.clamp(requested-p.level, 1, l:GetMaxPossibleLevel(a.path)-p.level)
                 local cost = l:GetLevelUpgradeCost(a.path, levels, t.BuffHandler:GetDiscount(), gameClass.GetTowerCostMultiplier(t.Type), t:GetDynamicPriceScalingData())
                 if not stats:HasCash(cost) then return false, "cash" end
                 p.levels=levels
@@ -259,6 +274,10 @@ function m.new(common, reader, ctx, log)
         if not ok or not accepted then
             report(a, "failed", tostring(ok and reason or accepted))
             return false
+        end
+        if p.already then
+            report(a,"observed","upgrade_already_at_requested_level")
+            return true
         end
         p.deadline = os.clock() + (a.kind=="ability" and 1.0 or a.kind=="upgrade" and 1.5 or 5)
         if a.kind=="skip" then pendingSkip=p
