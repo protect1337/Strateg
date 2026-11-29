@@ -1,4 +1,4 @@
-local m={version="adaptive-v38"}
+local m={version="adaptive-v39"}
 
 function m.new(c,routes,los,spots,initSlice)
     local x={}
@@ -262,7 +262,7 @@ function m.new(c,routes,los,spots,initSlice)
         return b
     end
     local prepared
-    local function simulate(s,idx,policy,stress,replay,notify,parent,keep,replaySkips,live)
+    local function simulate(s,idx,policy,stress,replay,notify,parent,keep,replaySkips,live,endAt)
         local r=routes[idx]
         local slice=s.runtimeSlice
         local function pause() if slice then slice() end end
@@ -1088,7 +1088,7 @@ function m.new(c,routes,los,spots,initSlice)
             z.time=cfg.SetUpTime or 15
             checkpoint(0)
         end
-        local endWave=live and live.endWave or maxWave
+        local endWave=math.min(maxWave,endAt or (live and live.endWave) or maxWave)
         for wi=firstWave,endWave do
             if s.cancel and s.cancel() then return end
             local w=c.forecast.wave(wi)
@@ -1606,7 +1606,7 @@ function m.new(c,routes,los,spots,initSlice)
         local improvedAt=0
         local bestRank=-math.huge
         local function policyKey(p)
-            local fields={"allocator","vectorMode","batchUpgrades","deadlineMode","contention","siteBias","emergencySpend","reserve","liveWeight","investInterval","skipResidual","hpExponent","saturation","saturationPower","vectorQuery","capitalMode","capitalHorizon","lookAhead","priceExponent","timeWeight","portfolioWait","risk","siteBreadth","fast","earlySkip","skipDelay","querySearch","commitChain","focusType","focusWeight"}
+            local fields={"allocator","vectorMode","throughputMode","crowdFactor","urgentRisk","batchUpgrades","deadlineMode","contention","siteBias","emergencySpend","reserve","liveWeight","investInterval","skipResidual","hpExponent","saturation","saturationPower","vectorQuery","capitalMode","capitalHorizon","lookAhead","priceExponent","timeWeight","portfolioWait","risk","siteBreadth","fast","earlySkip","skipDelay","querySearch","commitChain","focusType","focusWeight"}
             local key={tostring(p.cancelEarly),tostring(p.grenades),tostring(p.grenadeScale)}
             for w=0,maxWave do
                 local v=settings(p,w)
@@ -1665,13 +1665,14 @@ function m.new(c,routes,los,spots,initSlice)
         local function report(i,n,w,z,phase)
             if s.progress then s.progress(i,n,w,z.lives,phase) end
         end
-        local function evaluate(policy,i,n,phase,parent)
+        local function evaluate(policy,i,n,phase,parent,precomputed,precomputedCheckpoints)
             local key=policyKey(policy)
             if policySeen[key] then duplicatePolicies+=1 return true end
             policySeen[key]=true
             attempts+=1
             if round>0 then repairAttempts+=1 end
-            local v,checkpoints=simulate(s,idx,policy,false,nil,function(w,z) report(i,n,w,z,phase) end,parent,true)
+            local v,checkpoints=precomputed,precomputedCheckpoints
+            if not v then v,checkpoints=simulate(s,idx,policy,false,nil,function(w,z) report(i,n,w,z,phase) end,parent,true) end
             if not v then return false end
             if not failed or score(v)>score(failed) then failed=v end
             local problem=weak(v)
@@ -1751,9 +1752,126 @@ function m.new(c,routes,los,spots,initSlice)
             retain(v,policy,problem,failedStress,checkpoints)
             return true
         end
+        -- Beam search on *simulated wave boundaries*. A node owns a concrete
+        -- checkpoint, including enemies, cooldowns, projectiles, cash and actions.
+        -- Branch policies generate different investments; combat, not heuristic
+        -- rank, decides whether each node survives. All winners still get replayed.
+        local beamRuns,beamReused,beamReached=0,0,0
+        local beam={{p=vectorRoots[1],checkpoints=nil}}
+        local function branchPolicy(parent,from,to,k)
+            local root=vectorRoots[(k*7+from*3)%#vectorRoots+1]
+            local p=table.clone(parent.p)
+            p.repairs=table.clone(parent.p.repairs or {})
+            local patch=table.clone(root)
+            patch.from=from patch.to=to
+            patch.batchUpgrades=true
+            patch.vectorMode=true
+            patch.throughputMode=k~=4
+            patch.crowdFactor=({0.4,0.8,1,0.6,0.65,0.9})[(k-1)%6+1]
+            patch.hpExponent=({0.0,0.25,0.5,0.35,0.2,0.6})[(k-1)%6+1]
+            patch.priceExponent=({-0.18,0.05,0.25,0.12,0.4,0.0})[(k-1)%6+1]
+            patch.reserve=({12,8,4,8,0,12})[(k-1)%6+1]
+            patch.portfolioWait=({1.0,1.12,1.25,1.08,1.5,0.95})[(k-1)%6+1]
+            patch.capitalHorizon=({60,45,30,45,25,70})[(k-1)%6+1]
+            patch.lookAhead=({5,4,3,6,2,7})[(k-1)%6+1]
+            patch.commitChain=true
+            patch.deadlineMode=k==3 or k==5
+            patch.urgentRisk=0.8
+            patch.emergencySpend=patch.deadlineMode
+            patch.vectorQuery=(k==2 or k==6) and 2 or 0
+            patch.fast=k==5
+            patch.skipResidual=0.08
+            patch.skipDelay=5
+            patch.earlySkip=false
+            patch.investInterval=1.25
+            p.repairs[#p.repairs+1]=patch
+            return p
+        end
+        local function boundaryKey(node,wi)
+            local z=node.checkpoints[wi].z
+            local parts={}
+            for _,t in ipairs(z.towers) do
+                parts[#parts+1]=string.format("%.3f:%.3f:%.3f:%d:%d:%d:%.2f:%.2f",t.pos.X,t.pos.Y,t.pos.Z,t.st.path1,t.st.path2,t.query or 0,t.nextShot-z.time,t.grenadeAt and t.grenadeAt-z.time or -1)
+            end
+            table.sort(parts)
+            for _,e in ipairs(z.enemies) do
+                parts[#parts+1]=string.format("%s:%.2f:%.2f:%.2f",e.capitalKey or e.type,e.dist,e.hp,e.shield or 0)
+            end
+            return table.concat(parts,";")..string.format("|%.2f:%.2f:%.2f",z.lives,z.cash,z.time)
+        end
+        for from=1,maxWave,2 do
+            if stopSearch() or #beam==0 or os.clock()-began>=35 then break end
+            local to=math.min(maxWave,from+1)
+            local candidates,seen={},{}
+            for pi,parent in ipairs(beam) do
+                for k=1,(from==1 and 6 or 5) do
+                    if s.cancel and s.cancel() then return end
+                    if os.clock()-began>=35 or stopSearch() then break end
+                    local p=branchPolicy(parent,from==1 and 0 or from,to,k)
+                    local res,cps=simulate(s,idx,p,false,nil,nil,parent,true,nil,nil,to)
+                    if not res then return end
+                    beamRuns+=1 beamReused+=res.reusedWaves or 0
+                    if res.to==to and res.lives>0 and res.unknown==0 and math.abs(res.ledgerError)<0.01 and cps[to] then
+                        beamReached=math.max(beamReached,to)
+                        local node={p=p,v=res,checkpoints=cps}
+                        if to==maxWave then
+                            if res.complete then
+                                if not evaluate(p,k,5,"beam final",nil,res,cps) then return end
+                            end
+                        else
+                            local key=boundaryKey(node,to)
+                            if not seen[key] then
+                                seen[key]=true
+                                local z=cps[to].z
+                                local allocator=capitalByRoute[idx]
+                                node.ready=allocator and allocator.readiness(z,to+1,s.runtimeSlice) or 0
+                                node.remaining=res.remainingHP or 0
+                                candidates[#candidates+1]=node
+                            end
+                        end
+                    elseif not failed or score(res)>score(failed) then failed=res end
+                end
+                if stopSearch() then break end
+            end
+            if to==maxWave then break end
+            if #candidates==0 then break end
+            -- Multi-objective beam: best health, future readiness, cash and
+            -- speed each get a slot. Never confuse different portfolio states.
+            local nextBeam,used={},{}
+            local function pick(rank)
+                local chosen,bestValue
+                for _,node in ipairs(candidates) do
+                    if not used[node] then
+                        local value=rank(node)
+                        if not chosen or value>bestValue then chosen,bestValue=node,value end
+                    end
+                end
+                if chosen then used[chosen]=true nextBeam[#nextBeam+1]=chosen end
+            end
+            local function balance(n)
+                return n.v.lives*2+n.ready*450+n.v.cash/120-n.v.time*0.35-n.remaining*0.035
+            end
+            pick(balance)
+            pick(function(n) return n.v.lives*5+n.ready*220-n.remaining*0.08-n.v.time*0.15 end)
+            pick(function(n) return n.ready*900+n.v.lives*1.5+n.v.cash/160-n.remaining*0.03 end)
+            pick(function(n) return n.v.lives*2+n.ready*300+n.v.cash/60-n.v.time*0.8-n.remaining*0.05 end)
+            beam=nextBeam
+            if s.progress then s.progress(to,maxWave,to,beam[1].v.lives,"beam boundary "..to.." | "..#candidates.." survivors | "..beamRuns.." branches") end
+        end
+        -- Extend retained concrete states before spending time on full restarts.
+        if not stopSearch() then
+            for i,node in ipairs(beam) do
+                if node.v and os.clock()-began<45 then
+                    local p=branchPolicy(node,node.v.to+1,maxWave,i)
+                    if not evaluate(p,i,#beam,"beam extend",node) then return end
+                    if stopSearch() then break end
+                end
+            end
+        end
         -- Keep a portion of cheap baseline roots. Deadline-aware variants
         -- run as independent policies and preserve full combat verification.
-        for i=1,math.min(18,#vectorRoots) do
+        for i=1,math.min(8,#vectorRoots) do
+            if stopSearch() then break end
             local p=table.clone(vectorRoots[i])
             p.deadlineMode=true p.emergencySpend=true p.batchUpgrades=true
             p.contention=({0.025,0.07,0.15})[i%3+1]
@@ -1763,14 +1881,14 @@ function m.new(c,routes,los,spots,initSlice)
             p.fast=false
             if s.cancel and s.cancel() then return end
             if os.clock()-began>=35 then break end
-            if not evaluate(p,i,18,"deadline seed") then return end
+            if not evaluate(p,i,math.min(8,#vectorRoots),"deadline seed") then return end
             if stopSearch() then break end
         end
         -- Try inexpensive vector roots before expensive legacy repair.
         for i=1,#vectorRoots do
             if stopSearch() then break end
             if s.cancel and s.cancel() then return end
-            if i>1 and os.clock()-began>=65 then break end
+            if i>1 and (os.clock()-began>=65 or i>18) then break end
             rootCursor=i
             local p=table.clone(policies[i])
             p.batchUpgrades=true
@@ -1785,6 +1903,7 @@ function m.new(c,routes,los,spots,initSlice)
                 diagnostic.reason="search_budget_exhausted"
                 diagnostic.attempts=attempts
                 diagnostic.computeTime=os.clock()-began
+                diagnostic.beamRuns=beamRuns diagnostic.beamReached=beamReached diagnostic.beamReused=beamReused
                 return nil,diagnostic
             end
             round+=1
@@ -1904,7 +2023,8 @@ function m.new(c,routes,los,spots,initSlice)
         -- Reuse the checkpoints from the exact successful route replays.
         -- Do not simulate the same winning moves a third time.
         prepared=bestPrepared
-        plan.model="adaptive_v38_batch_and_boss_motion"
+        plan.model="adaptive_v39_wave_beam"
+        plan.beamRuns=beamRuns plan.beamReached=beamReached plan.beamReused=beamReused
         plan.searchMode=s.firstVerified and "first_verified" or "optimize"
         plan.reusedVerifiedCheckpoints=prepared~=nil
         plan.repairAttempts=repairAttempts

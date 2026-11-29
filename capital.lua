@@ -96,7 +96,27 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
                 end
             end
         end
-        waves[wi]={load=load,total=total}
+        local events={}
+        for _,ev in ipairs(w and w.events or {}) do
+            local e=ev.enemy
+            local i=register(e)
+            if i then
+                local at=ev.at or 0
+                local duration=route.length/math.max(0.1,e.speed or 1)
+                events[#events+1]={at=at,i=i,delta=1}
+                events[#events+1]={at=at+duration,i=i,delta=-1}
+            end
+        end
+        table.sort(events,function(a,b)
+            if a.at~=b.at then return a.at<b.at end
+            return a.delta<b.delta
+        end)
+        local concurrent,peak={},{}
+        for _,ev in ipairs(events) do
+            concurrent[ev.i]=(concurrent[ev.i] or 0)+ev.delta
+            peak[ev.i]=math.max(peak[ev.i] or 0,concurrent[ev.i])
+        end
+        waves[wi]={load=load,total=total,peak=peak}
     end
     for _,list in ipairs({summon1,summon2}) do for _,e in ipairs(list) do register(e) end end
     local n=#types
@@ -182,6 +202,7 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
     function x.choose(z,wi,age,opt,cap,chain,workSlice)
         local function pause() if workSlice then workSlice() end end
         local current,progress,weights,portfolio,urgency={}, {}, {}, {}, {}
+        local required={}
         local threats={}
         local total=0
         for _,e in ipairs(z.enemies) do
@@ -203,16 +224,26 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
         if terminal and total<=0 then return end
         for i=1,n do
             local weight=0
+            local need=demand[i]
             if not terminal then
                 for off=0,(opt.lookAhead or 4)-1 do
                     local wave=waves[math.max(1,wi)+off]
                     if not wave then break end
-                    weight+=(wave.load[i] or 0)/math.max(1,wave.total)/(1+off*0.65)
+                    local fraction=(wave.load[i] or 0)/math.max(1,wave.total)/(1+off*0.65)
+                    if opt.throughputMode then
+                        -- DPS needed to beat the travel deadline. The exposure
+                        -- matrix itself already contains inverse speed.
+                        fraction*=math.max(0.1,types[i].speed or 1)^0.65
+                        local simultaneous=math.max(1,wave.peak[i] or 1)
+                        need=math.max(need,demand[i]*(1+(simultaneous-1)*(opt.crowdFactor or 0.6))/(1+off*0.15))
+                    end
+                    weight+=fraction
                 end
             end
             weight+=(opt.liveWeight or 0.8)*(current[i] or 0)/math.max(1,total)
             if terminal then weight+=2*(urgency[i] or 0)/math.max(1,total) end
             if opt.focusType==types[i].type then weight*=opt.focusWeight or 2 end
+            required[i]=opt.throughputMode and math.max(need,current[i] or 0) or demand[i]
             weights[i]=weight
             portfolio[i]=0
             progress[i]=(progress[i] or 0)/math.max(1,current[i] or 0)
@@ -239,7 +270,7 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
         for i=1,n do
             local hp=demand[i]
             weights[i]/=math.max(10,hp)^(opt.hpExponent or 0.5)
-            weights[i]/=(1+portfolio[i]/hp*(opt.saturation or 0.3))^(opt.saturationPower or 1.5)
+            weights[i]/=(1+portfolio[i]/required[i]*(opt.saturation or 0.3))^(opt.saturationPower or 1.5)
             if weights[i]>0 then active[#active+1]=i end
         end
         -- Factor the dot product out of the site loop: O(S*E+P*S), not O(P*S*E).
@@ -307,7 +338,7 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
             pressure+=q.deficit*q.weight
             liveMass+=q.hp*q.weight
         end
-        local urgentMode=#urgent>0 and pressure>math.max(8,math.min(z.lives*0.18,liveMass*0.12))
+        local urgentMode=#urgent>0 and pressure>math.max(8,math.min(z.lives*(opt.urgentRisk or 0.18),liveMass*(opt.urgentRisk and 0.35 or 0.12)))
         local function marginal(pos,old,goal,delay)
             local result=0
             for _,q in ipairs(urgent) do
@@ -318,11 +349,11 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
             end
             return result
         end
-        if chain and opt.commitChain and (not urgentMode or terminal and opt.batchUpgrades) then
+        if chain and opt.commitChain and (not urgentMode or opt.throughputMode or terminal and opt.batchUpgrades) then
             for _,t in ipairs(z.towers) do
                 if (t.pos-chain.pos).Magnitude<0.1 then
                     local goal=byKey[chain.path1*10+chain.path2]
-                    if goal and goal.cost>t.st.cost and goal.cost-t.st.cost<=z.cash and goal.path1>=t.st.path1 and goal.path2>=t.st.path2 and (not terminal or value(t.pos,goal)>value(t.pos,t.st)) then
+                    if goal and goal.cost>t.st.cost and goal.cost-t.st.cost<=z.cash and goal.path1>=t.st.path1 and goal.path2>=t.st.path2 and (not terminal or value(t.pos,goal)>value(t.pos,t.st)) and (not urgentMode or not opt.throughputMode or marginal(t.pos,t.st,goal,0.9)>0) then
                         local step=nextStep(t.st,goal,opt.batchUpgrades,z.cash)
                         if step then return {v=t,pos=t.pos,step=step,goal=goal,query=opt.vectorQuery or 0} end
                     end
@@ -395,7 +426,7 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
             local function test(item)
                 local old=item.v and item.v.st
                 local benefit=marginal(item.pos,old,item.goal,item.delay)
-                local rank=benefit/math.max(1,item.cost)^(terminal and 0 or 0.25)
+                local rank=benefit/math.max(1,item.cost)^(terminal and 0 or opt.throughputMode and math.min(0.15,opt.priceExponent or 0.15) or 0.25)
                 if rank>urgentRank then urgentBest,urgentRank=item,rank end
             end
             for _,item in ipairs(shortlist) do pause() test(item) end
@@ -441,6 +472,32 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
         end
         if wi<count and not emergency and not urgentMode and #z.towers>0 and z.cash>200 and waitRank>bestRank*(opt.portfolioWait or 1.35) then return end
         return best
+    end
+    -- A beam boundary must retain combat-ready portfolios, not simply states
+    -- with the most cash. The estimate ranks future coverage only; actual HP,
+    -- income, leaks and time are measured by the discrete simulator.
+    function x.readiness(z,wi,workSlice)
+        local capacity={}
+        for i=1,n do capacity[i]=0 end
+        for _,t in ipairs(z.towers) do
+            if workSlice then workSlice() end
+            local k=key(t.st)
+            local g=shape(t.pos,t.st,workSlice)
+            for i=1,n do capacity[i]+=g.length*rate[k][i]+g.gLength*abilityRate[k][i] end
+        end
+        local sum,weight=0,0
+        for j=math.max(1,wi),math.min(count,wi+2) do
+            local w=waves[j]
+            local discount=1/(1+(j-wi)*0.7)
+            for i,h in pairs(w.load) do
+                local importance=discount*h/math.max(1,w.total)
+                local need=demand[i]*(1+0.65*math.max(0,(w.peak[i] or 1)-1))
+                local ratio=capacity[i]/math.max(1,need)
+                sum+=importance*math.log(1+math.min(4,ratio))
+                weight+=importance
+            end
+        end
+        return sum/math.max(0.001,weight)
     end
     -- Exact segment/sphere exit bound; intentionally ignores LOS for safe liquidation.
     local exitCache={}
