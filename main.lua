@@ -187,6 +187,10 @@ local ok, err = xpcall(function()
                                     end
                                     return
                                 end
+                                if string.find(phase,"beam boundary",1,true) then
+                                    print(string.format("[Strateg] %s | best retained HP %.1f",phase,lives))
+                                    return
+                                end
                                 local pct=math.floor((i-1+w/18)/n*100)
                                 if os.clock()-lastPrint>=0.2 or w==18 or w==1 and string.find(phase,"repair") then
                                     lastPrint=os.clock()
@@ -196,6 +200,7 @@ local ok, err = xpcall(function()
                             local now = state.get()
                             if plan and now and now.voting and now.map == snap.map and now.playerCount == 1 then
                                 log.record("forecast",{event="preflight",map=snap.map,rollout=plan})
+                                if plan.beamRuns then print(string.format("[Strateg] beam summary | %d branches | reached %d/%d | reused %d wave-prefixes",plan.beamRuns,plan.beamReached or 0,#ctx.economy.config.Waves,plan.beamReused or 0)) end
                                 local perf=plan.preflightPerformance
                                 if perf then print(string.format("[Strateg] preflight CPU %.2fs | peak slice %.2fms | yields %d",perf.cpuSeconds,perf.peakSliceMs,perf.yields)) end
                                 if not plan.ready or plan.to~=#ctx.economy.config.Waves then

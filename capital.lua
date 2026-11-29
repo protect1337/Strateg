@@ -349,7 +349,8 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
             end
             return result
         end
-        if chain and opt.commitChain and (not urgentMode or opt.throughputMode or terminal and opt.batchUpgrades) then
+        local branchActive=opt.branchPick and z.branchStage~=opt.branchStart
+        if chain and opt.commitChain and not branchActive and (not urgentMode or opt.throughputMode or terminal and opt.batchUpgrades) then
             for _,t in ipairs(z.towers) do
                 if (t.pos-chain.pos).Magnitude<0.1 then
                     local goal=byKey[chain.path1*10+chain.path2]
@@ -399,7 +400,7 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
                         if cost<=z.cash then
                             local item={v=t,pos=pos,step=step,goal=goal,query=opt.vectorQuery or 0,rank=rank,cost=cost,delay=delay}
                             if rank>bestRank then bestRank=rank best=item end
-                            if urgentMode then offer(item) end
+                            if urgentMode or branchActive then offer(item) end
                         elseif rank>waitRank then waitRank=rank end
                     end
                 end
@@ -471,6 +472,15 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
             end
         end
         if wi<count and not emergency and not urgentMode and #z.towers>0 and z.cash>200 and waitRank>bestRank*(opt.portfolioWait or 1.35) then return end
+        if branchActive and best then
+            local alternative=0
+            for _,item in ipairs(shortlist) do
+                if item.rank>=bestRank*0.8 and (item.v~=best.v or (item.pos-best.pos).Magnitude>spacing*1.5 or key(item.goal)~=key(best.goal)) then
+                    alternative+=1
+                    if alternative>=opt.branchPick-1 then return item end
+                end
+            end
+        end
         return best
     end
     -- A beam boundary must retain combat-ready portfolios, not simply states

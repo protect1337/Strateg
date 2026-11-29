@@ -477,6 +477,7 @@ function m.new(c,routes,los,spots,initSlice)
                 if choice.v then t,cost=upgrade(choice.v,choice.step)
                 else t,cost=install(choice.pos,choice.goal.path1>=choice.goal.path2) end
                 if t then
+                    if opt.branchPick then z.branchStage=opt.branchStart end
                     setQuery(t,choice.query)
                     if opt.commitChain and choice.goal.cost>t.st.cost and choice.goal.cost-t.st.cost<=z.cash then
                         z.fundedChain={pos=t.pos,path1=choice.goal.path1,path2=choice.goal.path2,query=choice.query,wave=wi}
@@ -1606,7 +1607,7 @@ function m.new(c,routes,los,spots,initSlice)
         local improvedAt=0
         local bestRank=-math.huge
         local function policyKey(p)
-            local fields={"allocator","vectorMode","throughputMode","crowdFactor","urgentRisk","batchUpgrades","deadlineMode","contention","siteBias","emergencySpend","reserve","liveWeight","investInterval","skipResidual","hpExponent","saturation","saturationPower","vectorQuery","capitalMode","capitalHorizon","lookAhead","priceExponent","timeWeight","portfolioWait","risk","siteBreadth","fast","earlySkip","skipDelay","querySearch","commitChain","focusType","focusWeight"}
+            local fields={"allocator","vectorMode","throughputMode","crowdFactor","branchPick","branchStart","urgentRisk","batchUpgrades","deadlineMode","contention","siteBias","emergencySpend","reserve","liveWeight","investInterval","skipResidual","hpExponent","saturation","saturationPower","vectorQuery","capitalMode","capitalHorizon","lookAhead","priceExponent","timeWeight","portfolioWait","risk","siteBreadth","fast","earlySkip","skipDelay","querySearch","commitChain","focusType","focusWeight"}
             local key={tostring(p.cancelEarly),tostring(p.grenades),tostring(p.grenadeScale)}
             for w=0,maxWave do
                 local v=settings(p,w)
@@ -1779,6 +1780,8 @@ function m.new(c,routes,los,spots,initSlice)
             patch.urgentRisk=0.8
             patch.emergencySpend=patch.deadlineMode
             patch.vectorQuery=(k==2 or k==6) and 2 or 0
+            patch.branchPick=(k==2 or k==6) and (k==2 and 2 or 3) or nil
+            patch.branchStart=patch.branchPick and from or nil
             patch.fast=k==5
             patch.skipResidual=0.08
             patch.skipDelay=5
@@ -1790,14 +1793,13 @@ function m.new(c,routes,los,spots,initSlice)
         local function boundaryKey(node,wi)
             local z=node.checkpoints[wi].z
             local parts={}
-            for _,t in ipairs(z.towers) do
-                parts[#parts+1]=string.format("%.3f:%.3f:%.3f:%d:%d:%d:%.2f:%.2f",t.pos.X,t.pos.Y,t.pos.Z,t.st.path1,t.st.path2,t.query or 0,t.nextShot-z.time,t.grenadeAt and t.grenadeAt-z.time or -1)
+            -- Only deduplicate identical action/skip prefixes, not rounded
+            -- snapshots of positions, cooldowns or enemies.
+            for _,a in ipairs(z.moves) do
+                parts[#parts+1]=table.concat({a.kind or "purchase",tostring(a.wave),tostring(a.age),tostring(a.pos.x),tostring(a.pos.y),tostring(a.pos.z),tostring(a.path1),tostring(a.path2),tostring(a.query),tostring(a.upper)},":")
             end
-            table.sort(parts)
-            for _,e in ipairs(z.enemies) do
-                parts[#parts+1]=string.format("%s:%.2f:%.2f:%.2f",e.capitalKey or e.type,e.dist,e.hp,e.shield or 0)
-            end
-            return table.concat(parts,";")..string.format("|%.2f:%.2f:%.2f",z.lives,z.cash,z.time)
+            for j=1,wi do parts[#parts+1]="skip:"..j..":"..tostring(z.skips[j]) end
+            return table.concat(parts,";").."|"..tostring(z.lives)..":"..tostring(z.cash)..":"..tostring(z.time)..":"..tostring(z.branchStage)
         end
         for from=1,maxWave,2 do
             if stopSearch() or #beam==0 or os.clock()-began>=35 then break end
