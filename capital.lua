@@ -104,15 +104,15 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
         if slice then slice() end
     end
     local geometry={}
-    local function shape(pos,st)
+    local function shape(pos,st,currentSlice)
         local list=geometry[pos]
         if not list then list={} geometry[pos]=list end
         local k=key(st)
         if list[k] then return list[k] end
-        local gun=profile(pos,st.range,idx,slice)
+        local gun=profile(pos,st.range,idx,currentSlice)
         local a,b=exposure(gun)
         local g=rangeAbility[k]
-        local grenade=g and profile(pos,g.range,idx,slice,g.independent==true) or nil
+        local grenade=g and profile(pos,g.range,idx,currentSlice,g.independent==true) or nil
         local d,e=0,0
         if grenade then d,e=exposure(grenade) end
         local v={gun=gun,grenade=grenade,length=a,early=b,gLength=d,gEarly=e}
@@ -171,7 +171,7 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
         for _,t in ipairs(z.towers) do
             pause()
             local k=key(t.st)
-            local v=shape(t.pos,t.st)
+            local v=shape(t.pos,t.st,pause)
             for i=1,n do
                 if weights[i]>0 then
                     local a,_,d=lengths(v,i)
@@ -200,7 +200,7 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
         local early=opt.timeWeight or 0.6
         local function value(pos,st)
             local k=key(st)
-            local v=shape(pos,st)
+            local v=shape(pos,st,pause)
             if not terminal then return (v.length+early*v.early)*weightedGun[k]+(v.gLength+early*v.gEarly)*weightedAbility[k] end
             local sum=0
             for _,i in ipairs(active) do

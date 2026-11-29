@@ -276,7 +276,7 @@ function m.new(c,routes,los,spots,initSlice)
         local firstWave=1
         local initialCash=cfg.StartingCash
         local last=math.ceil(r.length)
-        if not live and keep and parent and policy.grenades==parent.p.grenades then
+        if not live and keep and parent and parent.checkpoints and policy.grenades==parent.p.grenades then
             for wi=0,maxWave-1 do
                 local cp=parent.checkpoints[wi]
                 if not cp or not sameSettings(settings(policy,wi),settings(parent.p,wi)) or (policy.skipAges and policy.skipAges[wi])~=(parent.p.skipAges and parent.p.skipAges[wi]) then break end
@@ -391,8 +391,8 @@ function m.new(c,routes,los,spots,initSlice)
             end
             return first<math.huge and first or nil
         end
-        local function liquidate(t,wi,age,record)
-            local first=saleFront(wi,age)
+        local function liquidate(t,wi,age,record,front)
+            local first=front or saleFront(wi,age)
             if not first or not allocator().expired(t,first) then return false end
             local refund=c.ranger.sellRefund(t.st.cost)
             if refund<=0 then return false end
@@ -436,9 +436,10 @@ function m.new(c,routes,los,spots,initSlice)
             if opt.vectorMode then
                 -- Sales are allowed independently of the investment wake-up.
                 -- Replay uses the same conservative bound and actual game sell rate.
-                if saleFront(wi,age) then
+                local front=saleFront(wi,age)
+                if front then
                     for j=#z.towers,1,-1 do
-                        if liquidate(z.towers[j],wi,age,true) then return end
+                        if liquidate(z.towers[j],wi,age,true,front) then return end
                     end
                 end
                 if z.time<(z.portfolioAt or 0) and wi>0 then return end
@@ -1287,7 +1288,7 @@ function m.new(c,routes,los,spots,initSlice)
                     if override~=nil then target=override>=0 and override or nil
                     elseif opt.fast then target=math.max(20.25,(opt.earlySkip and 20.25 or (w.last or 0)+0.5))+(opt.skipDelay or 0) end
                 end
-                if target and opt.vectorMode and not replay and not currentLive and not (policy.skipAges and policy.skipAges[wi]~=nil) then
+                if target and age+1e-6>=target and opt.vectorMode and not replay and not currentLive and not (policy.skipAges and policy.skipAges[wi]~=nil) then
                     local remaining=0
                     for _,e in ipairs(z.enemies) do remaining+=e.hp+(e.shield or 0) end
                     if remaining>math.max(100,(w.hp+w.shield)*(opt.skipResidual or 0.18)) then target=nil end
@@ -1626,7 +1627,7 @@ function m.new(c,routes,los,spots,initSlice)
             local problem=weak(v)
             local failedStress
             local reason=not v.complete and (v.unknown>0 and "unknown_data" or v.lives<=0 and "defeat" or "enemies_remaining") or math.abs(v.ledgerError)>0.01 and "cash_mismatch" or "victory"
-            if s.progress then s.progress(i,n,v.to,v.lives,"result "..phase,{reason=reason,cash=v.cash,earlyLoss=v.earlyLoss,remaining=v.remaining,remainingHP=v.remainingHP,unknown=v.unknown,spent=v.spent,income=v.income,bonuses=v.bonuses,ledgerError=v.ledgerError,attempt=attempts,wave=v.to,reusedWaves=v.reusedWaves,bossHP=v.bossHP,lastLeak=v.lastLeak,towers=v.history[#v.history] and v.history[#v.history].towers or 0,maxed=v.history[#v.history] and v.history[#v.history].maxed or 0,time=v.time}) end
+            if s.progress then s.progress(i,n,v.to,v.lives,"result "..phase,{reason=reason,cash=v.cash,earlyLoss=v.earlyLoss,remaining=v.remaining,remainingHP=v.remainingHP,unknown=v.unknown,spent=v.spent,income=v.income,bonuses=v.bonuses,ledgerError=v.ledgerError,attempt=attempts,wave=v.to,reusedWaves=v.reusedWaves,bossHP=v.bossHP,lastLeak=v.lastLeak,towers=v.history[#v.history] and v.history[#v.history].towers or 0,maxed=v.history[#v.history] and v.history[#v.history].maxed or 0,time=v.time,refunds=v.refunds,allocator=policy.vectorMode and "factorized" or "legacy"}) end
             if reason=="victory" then
                 local ok=true
                 local worst=v.lives
