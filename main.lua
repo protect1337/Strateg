@@ -43,6 +43,44 @@ local ok, err = xpcall(function()
     local easy = enums.Difficulties.Easy
     local difficultyVote = net.GetEvent("DifficultyVoteCast")
     local difficultyReady = net.GetEvent("DifficultyVoteReady")
+    local soloSpeed
+    local speedAttempts=0
+    local nextSpeedAt=0
+    local speedStatus
+    local function maintainSpeed(s)
+        if not s.running or s.playerCount~=1 or s.difficulty~="Easy" then return end
+        local now=os.clock()
+        local locked=workspace:GetAttribute("IsTutorial") or workspace:GetAttribute("SpeedBoostLocked") or workspace:GetAttribute("SpeedControlDisabled")
+        local function status(value,detail)
+            if value~=speedStatus then
+                speedStatus=value
+                log.record("decisions",{event="auto_speed",status=value,speed=s.speed,wave=s.wave,attempt=speedAttempts,detail=detail})
+            end
+        end
+        if locked then
+            speedAttempts=0
+            status("mode_locked")
+            return
+        end
+        if s.speed and s.speed>=1.49 then
+            status("confirmed")
+            speedAttempts=0
+            return
+        end
+        if speedStatus=="confirmed" or speedStatus=="mode_locked" then speedAttempts=0 end
+        if speedAttempts>=3 then status("unconfirmed") return end
+        if now<nextSpeedAt then return end
+        -- Respect the normal client cooldown; no local speed override.
+        local cooldown=tonumber(_G.SPEED_CONTROL_COOLDOWN) or 5
+        nextSpeedAt=now+math.max(2,cooldown+0.25)
+        speedAttempts+=1
+        local ok,err=pcall(function()
+            soloSpeed=soloSpeed or net.GetEvent("SoloToggleSpeedControl")
+            soloSpeed:FireServer(true,true)
+        end)
+        speedStatus=nil
+        status(ok and "requested" or "request_error",not ok and tostring(err) or nil)
+    end
     local voted = false
     local readySent = false
     local votes
@@ -114,7 +152,7 @@ local ok, err = xpcall(function()
         end
     end
 
-    log.record("decisions", {stage = "startup", mode = "auto", difficulty = "Easy", players = 1, moduleRevision = base, optimization = "live-finish-v4"})
+    log.record("decisions", {stage = "startup", mode = "auto", difficulty = "Easy", players = 1, moduleRevision = base, optimization = "auto-speed-v5"})
     connection = rs.Heartbeat:Connect(function(dt)
         elapsed += dt
         frames+=1 frameTime+=dt frameMax=math.max(frameMax,dt)
@@ -137,6 +175,7 @@ local ok, err = xpcall(function()
             local snap=reader.read()
             if not snap then return end
             snap=state.publish(snap)
+            maintainSpeed(snap)
             reconcile(snap)
             readerMs=(os.clock()-readAt)*1000
             if not prev or snap.time-prev.time>=0.4 or snap.wave~=prev.wave or snap.phase~=prev.phase or snap.outcome then
