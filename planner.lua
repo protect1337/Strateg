@@ -71,6 +71,7 @@ function m.new(c)
     local lastSale=-math.huge
     local lastFinalSpend=-math.huge
     local finalGoal
+    local finalWaitSince
     local all=c.ranger.all()
     local base=c.ranger.stats(0,0)
 
@@ -255,8 +256,8 @@ function m.new(c)
         return out
     end
 
-    local function value(st,pos,ts,delay)
-        local k=string.format("%.2f:%.2f:%.2f:%d:%d:%.2f:%.2f:%.2f",pos.X,pos.Y,pos.Z,st.path1,st.path2,st.range,st.dps,delay or 0)
+    local function value(st,pos,ts,delay,terminal)
+        local k=string.format("%.2f:%.2f:%.2f:%d:%d:%.2f:%.2f:%.2f:%s",pos.X,pos.Y,pos.Z,st.path1,st.path2,st.range,st.dps,delay or 0,tostring(terminal==true))
         local group=valueCache[ts]
         if not group then group={} valueCache[ts]=group end
         if group[k]~=nil then return group[k] end
@@ -282,7 +283,7 @@ function m.new(c)
         end
         local geometry=reachCache[ts]
         if not geometry then geometry={} reachCache[ts]=geometry end
-        local gk=string.format("%.17g:%.17g:%.17g:%.17g:%s",pos.X,pos.Y,pos.Z,st.range,dk)
+        local gk=string.format("%.17g:%.17g:%.17g:%.17g:%s:%s",pos.X,pos.Y,pos.Z,st.range,dk,tostring(terminal==true))
         local durations=geometry[gk]
         if not durations then durations={} geometry[gk]=durations end
         local score=0
@@ -295,9 +296,13 @@ function m.new(c)
                 local time=durations[i]
                 if time==nil then
                     time=0
-                    for _,point in ipairs(points[i]) do
+                    for n,point in ipairs(points[i]) do
                         workSlice()
-                        if (point-pos).Magnitude<=st.range and los(pos,point) then time+=1 end
+                        if (point-pos).Magnitude<=st.range and los(pos,point) then
+                            -- Terminal investments should pay off soon, while retaining
+                            -- some value for forward coverage if no nearby site exists.
+                            time+=terminal and 1/(1+(start+n-1)/12)^2 or 1
+                        end
                     end
                     durations[i]=time
                 end
@@ -714,9 +719,10 @@ function m.new(c)
         local best
         local speed=math.max(1,s.speed or 1)
         local function consider(action,goal,gain,cost)
-            if gain<=0 or cost>s.cash or not action then return end
-            -- Money has no terminal value. Prefer earlier useful damage; cost only breaks ties.
-            local rank=gain/(1+cost/math.max(1,s.cash)*0.15)
+            if gain<=0 or cost>s.cash or not action or action.kind=="upgrade" and not valid(action,s) then return end
+            -- Retain capital for another useful action rather than spending the
+            -- whole balance on a similar marginal score.
+            local rank=gain/(1+cost/math.max(1,s.cash)*0.5)
             if not best or rank>best.rank then best={action=pack(action),goal=goal,rank=rank,gain=gain,cost=cost} end
         end
         local function delay(a,b)
@@ -733,8 +739,8 @@ function m.new(c)
                     if st.path1>=t.path1 and st.path2>=t.path2 and st.cost>old.cost and st.cost-old.cost<=s.cash then
                         local action=nextStep(t,st,s.cash)
                         if action then
-                            current=current or value(old,pos,ts)
-                            local gain=value(st,pos,ts,delay(st.path1-t.path1,st.path2-t.path2))-current
+                            current=current or value(old,pos,ts,0,true)
+                            local gain=value(st,pos,ts,delay(st.path1-t.path1,st.path2-t.path2),true)-current
                             consider(action,{id=t.id,pos=t.pos,path1=st.path1,path2=st.path2,live=true},gain,st.cost-old.cost)
                         end
                     end
@@ -764,8 +770,8 @@ function m.new(c)
                 seen[key]=true
                 local rough=0
                 for _,g in ipairs(samples) do
-                    for _,point in ipairs(g.points) do
-                        if (point-pos).Magnitude<=maxRange then rough+=1 end
+                    for n,point in ipairs(g.points) do
+                        if (point-pos).Magnitude<=maxRange then rough+=1/(1+(n-1)*3/12)^2 end
                     end
                 end
                 if rough>0 then short[#short+1]={pos=pos,rank=rough} end
@@ -782,7 +788,7 @@ function m.new(c)
                         tested+=1
                         for _,st in ipairs(goals) do
                             workSlice()
-                            local gain=value(st,v.pos,ts,delay(st.path1,st.path2)+0.45*speed)
+                            local gain=value(st,v.pos,ts,delay(st.path1,st.path2)+0.45*speed,true)
                             consider(action,{pos=c.physics.pack(v.pos),path1=st.path1,path2=st.path2,live=true},gain,st.cost)
                         end
                         if tested>=12 then break end
@@ -856,9 +862,15 @@ function m.new(c)
         if final and finalGoal then
             local done
             investmentAction,done=follow(s,finalGoal,ts)
-            if done then finalGoal=nil end
-            if investmentAction then investmentAction.reason="final_investment_chain" end
-        elseif not final then finalGoal=nil end
+            if done then finalGoal=nil finalWaitSince=nil
+            elseif investmentAction then
+                finalWaitSince=nil
+                investmentAction.reason="final_investment_chain"
+            else
+                finalWaitSince=finalWaitSince or s.time
+                if s.time-finalWaitSince>=1.8 then finalGoal=nil finalWaitSince=nil end
+            end
+        elseif not final then finalGoal=nil finalWaitSince=nil end
         local baseline=cachedBaseline
         if baselineWave~=s.wave then baseline=nil cachedBaseline=nil end
         local a=queuedAction or investmentAction or plannedAction
@@ -880,7 +892,7 @@ function m.new(c)
         finished=nil
         if result then
             local shortRescue=result.kind=="emergency" and result.result and result.result.baseline and result.result.baseline.shortRescue
-            local ttl=shortRescue and math.min(1.5,shortRescue.nearest/math.max(0.01,s.speed or 1)) or result.kind=="skip" and 8 or result.kind=="emergency" and 4 or result.kind=="final_invest" and 5 or 2
+            local ttl=shortRescue and math.min(1.5,shortRescue.nearest/math.max(0.01,s.speed or 1)) or result.kind=="skip" and 8 or result.kind=="emergency" and 4 or result.kind=="final_invest" and 1.5 or 2
             local fresh=(sameDefense(result.s,s,result.kind=="emergency") or result.kind=="final_invest" and final and result.s.wave==s.wave and result.s.map==s.map and s.lives>=result.s.lives) and s.time-result.s.time<=ttl
             if result.error then errorMessage=result.error
             elseif fresh and result.result then
@@ -914,7 +926,7 @@ function m.new(c)
                         local old=v.goal.id and s.towers[v.goal.id]
                         local price=c.ranger.stats(v.goal.path1,v.goal.path2).cost-(old and c.ranger.stats(old.path1,old.path2).cost or 0)
                         if price<=s.cash then
-                            finalGoal=v.goal
+                            finalGoal=v.goal finalWaitSince=nil
                             candidate.reason="final_investment"
                             if not queuedAction then a=candidate end
                         end
@@ -936,7 +948,7 @@ function m.new(c)
         for _,q in ipairs(ts) do if q.eta<=45 then projectedDanger+=q.e.hp end end
         urgent=threatHP>0 and (nearest<=10 or threatHP>=s.lives or behind) or behind and projectedDanger>=math.max(50,s.lives*0.35)
         -- Never spend a skip budget while a real defense mismatch is developing.
-        if urgent and job and (job.kind=="skip" or job.kind=="spend") then job.cancelled=true end
+        if urgent and job and (job.kind=="skip" or job.kind=="spend" or job.kind=="final_invest") then job.cancelled=true end
         if urgent then skip.allowed=false skip.reason="emergency_priority" end
         local emergencyKey=string.format("%d:%d:%d:%d",s.wave,s.towerCount,math.floor(s.lives/10),math.floor(threatHP/100))
         local levels=0
@@ -952,7 +964,7 @@ function m.new(c)
             and s.waveAge+3.5*(s.speed or 1)>=w.last+0.25
             and next(s.enemies)~=nil
         if not job and not skip.allowed and not errorMessage then
-            if final and not finalGoal and #ts>0 and s.cash>=base.cost and s.time-lastFinalSpend>=0.5 then
+            if final and not urgent and not queued and not finalGoal and #ts>0 and s.cash>=base.cost and s.time-lastFinalSpend>=0.5 then
                 lastFinalSpend=s.time
                 launch("final_invest",s,function() return finalInvestment(s,ts) end)
             elseif urgent and s.time-lastEmergency>=(nearest<=12 and 0.35 or 1) and (emergencyKey~=lastEmergencyKey or s.time-lastEmergency>=(nearest<=12 and 0.65 or 2)) then
@@ -1018,6 +1030,10 @@ function m.new(c)
                 end)
             end
         end
+        -- Do not let the preflight purchase lane drain funds or change tower
+        -- levels while a terminal candidate is being selected or completed.
+        -- The verified plan remains a fallback when no dynamic candidate exists.
+        if final and not urgent and a and a.reason=="verified_plan" and (finalGoal or job and job.kind=="final_invest" and not job.cancelled) then a=nil end
         -- Liquidation is a separate lane. A purchase can proceed from observed
         -- cash while independent expired towers are being sold.
         local sales={}

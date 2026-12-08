@@ -69,7 +69,7 @@ function m.new(common, reader, ctx, log)
     function x.available(a)
         if a.id and pendingSales[a.id] then return false end
         if a.kind=="sell" and (pendingAbilities[a.id] or queryPending[a.id] or pending and pending.action.id==a.id) then return false end
-        return (a.kind~="ability" or not pendingAbilities[a.id]) and (not blocked[key(a)] or os.clock() >= blocked[key(a)])
+        return (a.kind~="ability" or not pendingAbilities[a.id] and not queryPending[a.id]) and (not blocked[key(a)] or os.clock() >= blocked[key(a)])
     end
 
     function x.ready(s)
@@ -167,7 +167,7 @@ function m.new(common, reader, ctx, log)
 
     function x.skipConfirmed(wi) return confirmedSkipWave==wi end
     function x.queryBusy(id) return queryPending[id]~=nil end
-    function x.abilityBusy(id) return pendingSales[id]~=nil or pendingAbilities[id]~=nil or pending and pending.action.id==id end
+    function x.abilityBusy(id) return pendingSales[id]~=nil or pendingAbilities[id]~=nil or queryPending[id]~=nil or pending and pending.action.id==id end
 
     function x.canSkip(s)
         return canVote and not pendingSkip and next(pendingSales)==nil and votedWave ~= s.wave
@@ -240,7 +240,9 @@ function m.new(common, reader, ctx, log)
                 sell:FireServer(t.Hash)
                 return true
             elseif a.kind == "ability" then
-                if not t or queryPending[a.id] or not s.enemies[a.target] then return false,"ability_target_missing" end
+                if not t then return false,"ability_tower_missing" end
+                if queryPending[a.id] then return false,"ability_query_pending" end
+                if not s.enemies[a.target] then return false,"ability_target_missing" end
                 local target=s.enemies[a.target]
                 local origin=ctx.physics.vec(s.towers[a.id].pos)
                 local ab = t.AbilityHandler.Abilities[a.name]
