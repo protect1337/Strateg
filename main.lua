@@ -1,6 +1,6 @@
 local rs = game:GetService("RunService")
 local rep = game:GetService("ReplicatedStorage")
-local base = "https://raw.githubusercontent.com/protect1337/Strateg/6f7e6ec9ceba1d5324ce40bdea452e3df8347227/"
+local base = "https://raw.githubusercontent.com/protect1337/Strateg/66451448f0b099d60b9afbab5b387bd9d051e7d2/"
 
 local function load(name)
     local src = game:HttpGet(base .. name .. ".lua")
@@ -114,7 +114,7 @@ local ok, err = xpcall(function()
         end
     end
 
-    log.record("decisions", {stage = "startup", mode = "auto", difficulty = "Easy", players = 1})
+    log.record("decisions", {stage = "startup", mode = "auto", difficulty = "Easy", players = 1, moduleRevision = base, optimization = "terminal-v2"})
     connection = rs.Heartbeat:Connect(function(dt)
         elapsed += dt
         frames+=1 frameTime+=dt frameMax=math.max(frameMax,dt)
