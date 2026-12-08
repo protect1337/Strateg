@@ -1607,6 +1607,79 @@ function m.new(c,routes,los,spots,initSlice)
         now.plan=nil wait.plan=nil
         return {allowed=allowed,reason=allowed and "full_match_skip" or best and best~=now and "better_wait_or_later" or "unsafe_skip",predictedLoss=now.loss,waitLoss=wait.loss,saved=saved,savedReal=saved and saved/math.max(0.01,s.speed or 1),delay=delay,threat=threat,lives=s.lives,preparedReason=why,tested=tested,now=now,wait=wait,alternatives=candidates,bestAt=best and best.at,plan=plan}
     end
+    -- Persist only the proposed move schedule, never simulator state or checkpoints.
+    -- A cached schedule must pass the same full replay on every current route.
+    function x.verifyCached(s,entry)
+        if type(entry)~="table" or type(entry.moves)~="table" or #entry.moves==0 or #entry.moves>5000 or type(entry.policy)~="table" or type(entry.skips)~="table" then return nil end
+        local began=os.clock()
+        local policy=table.clone(entry.policy)
+        policy.grenades=true
+        local skips={}
+        for _,v in ipairs(entry.skips) do
+            if type(v)~="table" or type(v.wave)~="number" or v.wave%1~=0 or v.wave<1 or v.wave>=maxWave or type(v.age)~="number" or v.age<0 or v.age>10000 then return nil end
+            skips[v.wave]=v.age
+        end
+        local seenPositions={}
+        local team=c.team.GetLocalPlayerTeamIndex()
+        local previousWave,previousAge=0,0
+        for _,a in ipairs(entry.moves) do
+            if s.runtimeSlice then s.runtimeSlice() end
+            if type(a)~="table" or type(a.pos)~="table" or type(a.wave)~="number" or a.wave%1~=0 or a.wave<previousWave or a.wave>maxWave or type(a.age)~="number" or a.age<0 or a.age>10000 or a.wave==previousWave and a.age<previousAge-1e-6 then return nil end
+            if type(a.path1)~="number" or type(a.path2)~="number" or not c.ranger.valid(a.path1,a.path2) then return nil end
+            if a.kind~=nil and a.kind~="purchase" and a.kind~="target" and a.kind~="sell" then return nil end
+            if a.query~=nil and (type(a.query)~="number" or a.query%1~=0 or a.query<0 or a.query>3) then return nil end
+            for _,axis in ipairs({"x","y","z"}) do
+                local n=a.pos[axis]
+                if type(n)~="number" or n~=n or math.abs(n)>1e6 then return nil end
+            end
+            local key=string.format("%.17g:%.17g:%.17g",a.pos.x,a.pos.y,a.pos.z)
+            if not seenPositions[key] then
+                if not c.placementHandler.Check(c.physics.vec(a.pos),c.ranger.config,team) then return nil end
+                seenPositions[key]=true
+            end
+            previousWave,previousAge=a.wave,a.age
+        end
+        local verifiedRoutes,checks={},{}
+        local worst,robustTime=math.huge,0
+        local chosen
+        local early=false
+        for wi,at in pairs(skips) do if at+1e-6<c.forecast.wave(wi).last then early=true break end end
+        local function passed(v)
+            return v and v.complete and v.to==maxWave and v.replayed==#entry.moves and v.unknown==0 and math.abs(v.ledgerError)<=0.01 and v.lives>=cfg.StartingLives-0.01
+        end
+        local simState=table.clone(s)
+        simState.cancel=function() return (s.cancel and s.cancel()) or os.clock()-began>12 end
+        for idx in pairs(routes) do
+            local v,cps=simulate(simState,idx,policy,false,entry.moves,function(w,z)
+                if s.progress then s.progress(1,1,w,z.lives,"cached route check") end
+            end,nil,true,skips)
+            if not passed(v) or not cps then return nil end
+            if not chosen then chosen=v end
+            worst=math.min(worst,v.lives)
+            robustTime=math.max(robustTime,v.time)
+            if early then
+                local alt=table.clone(policy)
+                alt.cancelEarly=true
+                local test=simulate(simState,idx,alt,false,entry.moves,nil,nil,false,skips)
+                if not passed(test) then return nil end
+                worst=math.min(worst,test.lives)
+                robustTime=math.max(robustTime,test.time)
+            end
+            verifiedRoutes[idx]=cps
+            checks[#checks+1]={route=idx,complete=true,lives=v.lives,earlyLoss=v.earlyLoss,remaining=v.remaining,replayed=v.replayed}
+        end
+        if not chosen or type(entry.time)~="number" or robustTime>entry.time+1 then return nil end
+        chosen.moves=entry.moves chosen.skips=skips chosen.policy=policy
+        chosen.ready=true chosen.routeLives=worst chosen.checks=checks chosen.abilityReplay=true
+        chosen.time=robustTime chosen.realTime=robustTime/1.5
+        chosen.searchMode="cached_verified" chosen.reusedVerifiedCheckpoints=true
+        chosen.attempts=1 chosen.computeTime=os.clock()-began
+        chosen.model="adaptive_v41_deadline_rescue"
+        chosen.cacheVerified=true
+        prepared={moves=chosen.moves,routes=verifiedRoutes}
+        return chosen
+    end
+
     function x.search(s)
         local began=os.clock()
         local idx,short

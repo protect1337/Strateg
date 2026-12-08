@@ -140,8 +140,47 @@ function m.new(c)
             end
             if progress then progress(i,n,w,lives,phase,detail) end
         end
-        local first,plan=search.search(init)
+        -- JSON is optional: executors without file APIs retain the normal search.
+        -- Use a map-specific cache and verify the complete replay before use.
+        local cacheName="Strateg_plan_v3_"..string.gsub(s.map,"[^%w_-]","_")..".json"
+        local hs=game:GetService("HttpService")
+        local cacheStatus="unavailable"
+        local plan
+        if type(readfile)=="function" then
+            local ok,entry=pcall(function()
+                if type(isfile)=="function" and not isfile(cacheName) then return nil end
+                local raw=readfile(cacheName)
+                if #raw>2000000 then return nil end
+                return hs:JSONDecode(raw)
+            end)
+            cacheStatus="miss"
+            if ok and type(entry)=="table" and entry.schema==3 and entry.mapKey==mapKey then
+                cacheStatus="rejected"
+                -- JSON object keys may be strings. The actual replay skip
+                -- schedule is serialized as explicit wave/age records.
+                local verified,candidate=pcall(search.verifyCached,init,entry)
+                if verified and candidate then plan=candidate cacheStatus="verified_hit" end
+            end
+        end
+        if cancel and cancel() then return end
+        if not plan then
+            local first
+            first,plan=search.search(init)
+            if plan and plan.ready and plan.to==#c.economy.config.Waves and plan.routeLives>=init.lives-0.01 and type(writefile)=="function" then
+                local ok=pcall(function()
+                    local skipList={}
+                    for wi,age in pairs(plan.skips or {}) do skipList[#skipList+1]={wave=wi,age=age} end
+                    local policy=table.clone(plan.policy)
+                    -- In replay mode skip times come from skipList, not the
+                    -- search-only sparse skipAges table.
+                    policy.skipAges=nil
+                    writefile(cacheName,hs:JSONEncode({schema=3,mapKey=mapKey,moves=plan.moves,policy=policy,skips=skipList,time=plan.time}))
+                end)
+                cacheStatus=cacheStatus..(ok and "_saved" or "_save_failed")
+            end
+        end
         if not plan then return end
+        plan.cacheStatus=cacheStatus
         local tailCPU=math.max(0,os.clock()-began)
         plan.preflightPerformance={mode="turbo",cpuSeconds=cpu+tailCPU,peakSliceMs=math.max(peak,tailCPU)*1000,yields=yields,targetSliceMs=50}
         if plan.ready and plan.to==#c.economy.config.Waves then rollout=plan cursor=1 end
