@@ -27,7 +27,7 @@ function m.new(c)
             -- A normal 60 FPS frame is ~16.7ms. The old 6-12ms thresholds
             -- throttled even healthy clients to sub-millisecond slices.
             if j.kind=="skip" then
-                j.budget=frame>0.030 and 0.001 or frame>0.022 and 0.002 or 0.0035
+                j.budget=frame>0.030 and 0.001 or frame>0.022 and 0.002 or 0.0045
             elseif j.kind=="final_invest" then
                 j.budget=frame>0.030 and 0.0006 or frame>0.022 and 0.0012 or 0.002
             else
@@ -48,7 +48,7 @@ function m.new(c)
     end
     local function launch(kind,s,fn)
         if job then return end
-        local j={kind=kind,s=s,cpu=0,sliceAt=os.clock(),budget=kind=="skip" and 0.002 or kind=="final_invest" and 0.0012 or 0.00075}
+        local j={kind=kind,s=s,cpu=0,sliceAt=os.clock(),budget=kind=="skip" and 0.003 or kind=="final_invest" and 0.0012 or 0.00075}
         job=j
         task.spawn(function()
             j.thread=coroutine.running()
@@ -74,6 +74,10 @@ function m.new(c)
     local finalWaitSince
     local all=c.ranger.all()
     local base=c.ranger.stats(0,0)
+    local minInvestment=math.min(base.cost,c.ranger.stats(1,0).cost-base.cost,c.ranger.stats(0,1).cost-base.cost)
+    local fullInvestment=base.cost
+    for _,st in ipairs(all) do fullInvestment=math.max(fullInvestment,st.cost) end
+    local terminalSample,terminalDps
 
     local function prepare(s,slice)
         if not s.map or not s.spawnIndices or #s.spawnIndices==0 then return false end
@@ -96,7 +100,7 @@ function m.new(c)
             soldWave=nil
             skipContinuation=nil
             queued=nil
-            finalGoal=nil lastSale=-math.huge lastFinalSpend=-math.huge
+            finalGoal=nil finalWaitSince=nil terminalSample=nil terminalDps=nil lastSale=-math.huge lastFinalSpend=-math.huge
             if job then job.cancelled=true end
             finished=nil cachedBaseline=nil baselineWave=nil lastEmergencyKey=nil lastSkipKey=nil lastPreparedWave=nil
         end
@@ -754,7 +758,7 @@ function m.new(c)
     end
 
     local function finalInvestment(s,ts)
-        if #ts==0 or s.cash<base.cost then return end
+        if #ts==0 or s.cash<minInvestment then return end
         local best
         local speed=math.max(1,s.speed or 1)
         local function consider(action,goal,gain,cost)
@@ -765,7 +769,9 @@ function m.new(c)
             if not best or rank>best.rank then best={action=pack(action),goal=goal,rank=rank,gain=gain,cost=cost} end
         end
         local function delay(a,b)
-            return (0.25+(math.max(0,a)+math.max(0,b))*0.25)*speed
+            -- Multi-level upgrades on one path are sent as a single request.
+            local requests=(a>0 and 1 or 0)+(b>0 and 1 or 0)
+            return (0.25+requests*0.35+(math.max(0,a)+math.max(0,b))*0.08)*speed
         end
         for _,t in pairs(s.towers) do
             workSlice()
@@ -786,7 +792,7 @@ function m.new(c)
                 end
             end
         end
-        if s.towerCount<(s.towerLimit or 0) then
+        if s.cash>=base.cost and s.towerCount<(s.towerLimit or 0) then
             local goals={}
             for _,st in ipairs(all) do
                 if st.cost<=s.cash then goals[#goals+1]=st end
@@ -875,7 +881,31 @@ function m.new(c)
         if job and not sameDefense(job.s,s,job.kind=="emergency") and (job.kind~="final_invest" or job.s.wave~=s.wave or job.s.map~=s.map or s.lives<job.s.lives) then job.cancelled=true end
         local ts=threat(s)
         local w=c.forecast.wave(s.wave)
-        local final=s.wave==#c.economy.config.Waves and w and s.waveAge and s.waveAge>=w.last+1
+        local terminal=s.wave==#c.economy.config.Waves
+        local final=terminal and w and s.waveAge and s.waveAge>=w.last+1
+        -- Start live investments once the boss is actually visible, not only
+        -- after the final scheduled spawn. Keep the existing spawn guard for sales.
+        local liveFinal=final
+        if terminal and not liveFinal then
+            for _,q in ipairs(ts) do if q.e.boss then liveFinal=true break end end
+        end
+        local remainingHP=0
+        local endSoon=false
+        if final then
+            for _,e in pairs(s.enemies) do remainingHP+=math.max(0,e.hp or 0)+math.max(0,e.shield or 0) end
+            if not terminalSample then terminalSample={at=s.time,hp=remainingHP}
+            elseif s.time-terminalSample.at>=0.5 then
+                local dt=s.time-terminalSample.at
+                local delta=terminalSample.hp-remainingHP
+                if delta<0 then terminalDps=nil
+                else
+                    local rate=delta/dt
+                    terminalDps=terminalDps and terminalDps*0.5+rate*0.5 or rate
+                end
+                terminalSample={at=s.time,hp=remainingHP}
+            end
+            endSoon=remainingHP==0 or (terminalDps and terminalDps>0 and remainingHP/terminalDps<=3) or false
+        else terminalSample=nil terminalDps=nil end
         local planned,plannedAction=false,nil
         while cursor<=#rollout.moves do
             local goal=rollout.moves[cursor]
@@ -898,7 +928,7 @@ function m.new(c)
             if done then queued=nil end
         end
         local investmentAction
-        if final and finalGoal then
+        if liveFinal and finalGoal then
             local done
             investmentAction,done=follow(s,finalGoal,ts)
             if done then finalGoal=nil finalWaitSince=nil
@@ -909,7 +939,7 @@ function m.new(c)
                 finalWaitSince=finalWaitSince or s.time
                 if s.time-finalWaitSince>=1.8 then finalGoal=nil finalWaitSince=nil end
             end
-        elseif not final then finalGoal=nil finalWaitSince=nil end
+        elseif not liveFinal then finalGoal=nil finalWaitSince=nil end
         local baseline=cachedBaseline
         if baselineWave~=s.wave then baseline=nil cachedBaseline=nil end
         local a=queuedAction or investmentAction or plannedAction
@@ -932,7 +962,7 @@ function m.new(c)
         if result then
             local shortRescue=result.kind=="emergency" and result.result and result.result.baseline and result.result.baseline.shortRescue
             local ttl=shortRescue and math.min(1.5,shortRescue.nearest/math.max(0.01,s.speed or 1)) or result.kind=="skip" and 8 or result.kind=="emergency" and 4 or result.kind=="final_invest" and 1.5 or 2
-            local fresh=(sameDefense(result.s,s,result.kind=="emergency") or result.kind=="final_invest" and final and result.s.wave==s.wave and result.s.map==s.map and s.lives>=result.s.lives) and s.time-result.s.time<=ttl
+            local fresh=(sameDefense(result.s,s,result.kind=="emergency") or result.kind=="final_invest" and liveFinal and result.s.wave==s.wave and result.s.map==s.map and s.lives>=result.s.lives) and s.time-result.s.time<=ttl
             if result.error then errorMessage=result.error
             elseif fresh and result.result then
                 local v=result.result
@@ -959,7 +989,7 @@ function m.new(c)
                         else skip.allowed=false skip.reason="forecast_changed" end
                     else if skip.allowed then skip.reason="vote_window_closed" end skip.allowed=false end
                     skip.plan=nil
-                elseif result.kind=="final_invest" and final and not finalGoal and v.goal then
+                elseif result.kind=="final_invest" and liveFinal and not finalGoal and v.goal then
                     local candidate,done=follow(s,v.goal,ts)
                     if candidate and not done and valid(candidate,s) then
                         local old=v.goal.id and s.towers[v.goal.id]
@@ -1003,7 +1033,7 @@ function m.new(c)
             and s.waveAge+3.5*(s.speed or 1)>=w.last+0.25
             and next(s.enemies)~=nil
         if not job and not skip.allowed and not errorMessage then
-            if final and not urgent and not queued and not finalGoal and #ts>0 and s.cash>=base.cost and s.time-lastFinalSpend>=0.5 then
+            if liveFinal and not endSoon and not urgent and not queued and not finalGoal and #ts>0 and s.cash>=minInvestment and s.time-lastFinalSpend>=0.35 then
                 lastFinalSpend=s.time
                 launch("final_invest",s,function() return finalInvestment(s,ts) end)
             elseif urgent and s.time-lastEmergency>=(nearest<=12 and 0.35 or 1) and (emergencyKey~=lastEmergencyKey or s.time-lastEmergency>=(nearest<=12 and 0.65 or 2)) then
@@ -1072,20 +1102,25 @@ function m.new(c)
         -- Do not let the preflight purchase lane drain funds or change tower
         -- levels while a terminal candidate is being selected or completed.
         -- The verified plan remains a fallback when no dynamic candidate exists.
-        if final and not urgent and a and a.reason=="verified_plan" and (finalGoal or job and job.kind=="final_invest" and not job.cancelled) then a=nil end
+        if liveFinal and not urgent and a and a.reason=="verified_plan" and (finalGoal or job and job.kind=="final_invest" and not job.cancelled) then a=nil end
         -- Liquidation is a separate lane. A purchase can proceed from observed
         -- cash while independent expired towers are being sold.
         local sales={}
-        local emergencyAction=a and (a.reason=="emergency_intercept" or a.reason=="emergency_upgrade" or a.reason=="emergency_fund")
-        if final and s.time-lastSale>=0.10 then
+        -- Sell only to replenish purchasing power. Do not liquidate the whole
+        -- board when a victory is imminent or there is already money for a full tower.
+        if final and (urgent or not endSoon) and s.cash<fullInvestment and s.time-lastSale>=0.35 then
             local candidates=c.tactics.safeSales(s,routes,all,32)
             for _,sale in ipairs(candidates) do
-                if valid(sale,s) and not (emergencyAction and a.id==sale.id) then
+                if valid(sale,s) and not (a and a.id==sale.id) and not (finalGoal and finalGoal.id==sale.id) and not (queued and queued.id==sale.id) then
                     sales[#sales+1]=sale
-                    if finalGoal and finalGoal.id==sale.id then finalGoal=nil end
+                    if finalGoal and finalGoal.id==sale.id then finalGoal=nil finalWaitSince=nil end
                     if queued and queued.id==sale.id then queued=nil end
                     if a and a.id==sale.id then a=nil end
-                    if #sales>=8 then break end
+                    -- Confirm refunds before selling more. A sale is useful only
+                    -- if the released capital can be reinvested.
+                    local released=0
+                    for _,v in ipairs(sales) do released+=v.refund or 0 end
+                    if #sales>=2 or s.cash+released>=fullInvestment then break end
                 end
             end
             if #sales>0 then lastSale=s.time end
@@ -1095,7 +1130,7 @@ function m.new(c)
             local q=ts[i]
             top[i]={id=q.id,type=q.e.type,hp=q.e.hp,eta=q.eta,etaReal=q.eta/math.max(0.01,s.speed or 1),dist=q.d,boss=q.e.boss}
         end
-        return {wave=s.wave,revision=s.revision,threats=top,baseline=baseline,recommendation=a or {kind="hold",reason=urgent and "emergency_search" or planned and "saving_for_verified_move" or "no_affordable_useful_action",cash=s.cash,move=planned and cursor or nil},skip=skip,mode="auto",targets=targets,sales=sales,emergency=urgent,analysis=job and job.kind or result and result.kind,analysisMs=result and result.cpu,analysisWall=result and result.wall,analysisError=errorMessage,move=cursor,plannedGrenadeCasts=rollout.history[s.wave] and rollout.history[s.wave].grenadeCasts,plannedWaveLoss=rollout.history[s.wave] and rollout.history[s.wave].loss,plannedWaveHP=rollout.history[s.wave] and rollout.history[s.wave].lives}
+        return {wave=s.wave,revision=s.revision,threats=top,baseline=baseline,recommendation=a or {kind="hold",reason=urgent and "emergency_search" or planned and "saving_for_verified_move" or "no_affordable_useful_action",cash=s.cash,move=planned and cursor or nil},skip=skip,mode="auto",targets=targets,sales=sales,emergency=urgent,analysis=job and job.kind or result and result.kind,analysisMs=result and result.cpu,analysisWall=result and result.wall,analysisError=errorMessage,terminalRemainingHP=final and remainingHP or nil,terminalObservedDps=terminalDps,terminalEndSoon=final and endSoon or nil,move=cursor,plannedGrenadeCasts=rollout.history[s.wave] and rollout.history[s.wave].grenadeCasts,plannedWaveLoss=rollout.history[s.wave] and rollout.history[s.wave].loss,plannedWaveHP=rollout.history[s.wave] and rollout.history[s.wave].lives}
     end
     return x
 end
