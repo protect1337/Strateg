@@ -1,6 +1,6 @@
 local rs = game:GetService("RunService")
 local rep = game:GetService("ReplicatedStorage")
-local base = "https://raw.githubusercontent.com/protect1337/Strateg/9f1bb450898907c173d178a5f075fd3941d33f27/"
+local base = "https://raw.githubusercontent.com/protect1337/Strateg/6f7e6ec9ceba1d5324ce40bdea452e3df8347227/"
 
 local function load(name)
     local src = game:HttpGet(base .. name .. ".lua")
