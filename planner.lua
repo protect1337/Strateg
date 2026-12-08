@@ -10,6 +10,8 @@ function m.new(c)
     local cachedBaseline
     local baselineWave
     local valueCache=setmetatable({},{__mode="k"})
+    local reachCache=setmetatable({},{__mode="k"})
+    local sampleCache=setmetatable({},{__mode="k"})
     local job,finished
     local lastSkipKey
     local lastPreparedWave
@@ -22,9 +24,16 @@ function m.new(c)
         if os.clock()-j.sliceAt>=j.budget then
             j.cpu+=os.clock()-j.sliceAt
             local frame=task.wait()
-            -- Brief deadline rescue gets a larger, still bounded CPU slice.
-            j.budget=j.shortRescue and (frame>0.012 and 0.0006 or frame>0.008 and 0.001 or 0.0018)
-                or (frame>0.010 and 0.0003 or frame>0.006 and 0.00045 or 0.00075)
+            -- A normal 60 FPS frame is ~16.7ms. The old 6-12ms thresholds
+            -- throttled even healthy clients to sub-millisecond slices.
+            if j.kind=="skip" then
+                j.budget=frame>0.030 and 0.001 or frame>0.022 and 0.002 or 0.0035
+            elseif j.kind=="final_invest" then
+                j.budget=frame>0.030 and 0.0006 or frame>0.022 and 0.0012 or 0.002
+            else
+                j.budget=j.shortRescue and (frame>0.012 and 0.0006 or frame>0.008 and 0.001 or 0.0018)
+                    or (frame>0.010 and 0.0003 or frame>0.006 and 0.00045 or 0.00075)
+            end
             j.sliceAt=os.clock()
         end
         if j.cancelled then error("strateg_cancelled",0) end
@@ -39,7 +48,7 @@ function m.new(c)
     end
     local function launch(kind,s,fn)
         if job then return end
-        local j={kind=kind,s=s,cpu=0,sliceAt=os.clock(),budget=0.00075}
+        local j={kind=kind,s=s,cpu=0,sliceAt=os.clock(),budget=kind=="skip" and 0.002 or kind=="final_invest" and 0.0012 or 0.00075}
         job=j
         task.spawn(function()
             j.thread=coroutine.running()
@@ -251,6 +260,31 @@ function m.new(c)
         local group=valueCache[ts]
         if not group then group={} valueCache[ts]=group end
         if group[k]~=nil then return group[k] end
+        -- Different upgrade paths often share range and activation delay.
+        -- Reuse exact geometry within this immutable threat snapshot only.
+        local start=math.max(0.5,delay or 0)
+        local dk=string.format("%.17g",start)
+        local samples=sampleCache[ts]
+        if not samples then samples={} sampleCache[ts]=samples end
+        local points=samples[dk]
+        if not points then
+            points={}
+            for i=1,math.min(8,#ts) do
+                local q=ts[i]
+                local list={}
+                for t=start,math.min(75,q.eta),1 do
+                    workSlice()
+                    list[#list+1]=c.physics.at(q.r,q.d+q.speed*t)
+                end
+                points[i]=list
+            end
+            samples[dk]=points
+        end
+        local geometry=reachCache[ts]
+        if not geometry then geometry={} reachCache[ts]=geometry end
+        local gk=string.format("%.17g:%.17g:%.17g:%.17g:%s",pos.X,pos.Y,pos.Z,st.range,dk)
+        local durations=geometry[gk]
+        if not durations then durations={} geometry[gk]=durations end
         local score=0
         for i=1,math.min(8,#ts) do
             workSlice()
@@ -258,10 +292,14 @@ function m.new(c)
             local e=q.e
             if not e.air and not e.invulnerable and not e.noDamage and (not e.stealth or st.stealthDetection) then
                 local dps=st.dps*(st.ignoreResistance and 1 or 1-math.clamp((e.resist or {})[tostring(st.damageType)] or 0,0,1))
-                local time=0
-                for t=math.max(0.5,delay or 0),math.min(75,q.eta),1 do
-                    local p=c.physics.at(q.r,q.d+q.speed*t)
-                    if (p-pos).Magnitude<=st.range and los(pos,p) then time+=1 end
+                local time=durations[i]
+                if time==nil then
+                    time=0
+                    for _,point in ipairs(points[i]) do
+                        workSlice()
+                        if (point-pos).Magnitude<=st.range and los(pos,point) then time+=1 end
+                    end
+                    durations[i]=time
                 end
                 score+=math.min(e.hp+(e.shield or 0),dps*time)*(1+e.hp/math.max(1,q.eta)*0.1)
             end
@@ -689,12 +727,13 @@ function m.new(c)
             if t.owned and t.type=="Ranger" then
                 local old=c.ranger.stats(t.path1,t.path2)
                 local pos=c.physics.vec(t.pos)
-                local current=value(old,pos,ts)
+                local current
                 for _,st in ipairs(all) do
                     workSlice()
                     if st.path1>=t.path1 and st.path2>=t.path2 and st.cost>old.cost and st.cost-old.cost<=s.cash then
                         local action=nextStep(t,st,s.cash)
                         if action then
+                            current=current or value(old,pos,ts)
                             local gain=value(st,pos,ts,delay(st.path1-t.path1,st.path2-t.path2))-current
                             consider(action,{id=t.id,pos=t.pos,path1=st.path1,path2=st.path2,live=true},gain,st.cost-old.cost)
                         end
@@ -858,6 +897,9 @@ function m.new(c)
                     end
                 elseif result.kind=="skip" then
                     skip=v
+                    if skip.allowed and skip.savedReal and skip.savedReal<=math.max(0,s.time-result.s.time)+0.15 then
+                        skip.allowed=false skip.reason="benefit_expired"
+                    end
                     if skip.allowed and (skip.plan or skip.prepared) and c.executor.canSkip(s) and s.timerRemaining and s.timerRemaining>3.5*(s.speed or 1)+0.5 then
                         local hp=0
                         for _,e in pairs(s.enemies) do hp+=e.hp+(e.shield or 0) end

@@ -1454,7 +1454,7 @@ function m.new(c,routes,los,spots,initSlice)
         skips[wi]=at
         local simState=table.clone(s)
         local started=os.clock()
-        simState.cancel=function() return os.clock()-started>math.min(2.5,math.max(0.5,s.timerRemaining/math.max(1,s.speed or 1)-3.5)) end
+        simState.cancel=function() return os.clock()-started>math.min(2.5,math.max(0.1,s.timerRemaining/math.max(0.01,s.speed or 1)-3.5-0.5)) end
         local worst=math.huge
         local saved=math.huge
         local checkpointWave=wi+1
@@ -1496,7 +1496,8 @@ function m.new(c,routes,los,spots,initSlice)
         local age=s.waveAge
         local delay=s.timerRemaining
         local policy=rollout.policy
-        local limit=s.runtimeSlice and math.min(7,math.max(2,delay/math.max(1,s.speed or 1)-1)) or 3
+        local voteBudget=math.max(0.1,delay/math.max(0.01,s.speed or 1)-3.5-0.5)
+        local limit=math.min(s.runtimeSlice and 7 or 3,voteBudget)
         local simState=table.clone(s)
         simState.cancel=function() return os.clock()-started>limit end
         local candidates={}
@@ -1561,6 +1562,19 @@ function m.new(c,routes,los,spots,initSlice)
                 now.loss=math.max(now.loss,cancel.loss)
                 now.time=math.max(now.time,cancel.time)
                 now.score=objective(now,s.lives)
+            end
+        end
+        -- When an immediate zero-loss continuation is already proven faster,
+        -- do not spend the remaining vote window on three optional full replays.
+        if wait.complete and now.complete and now.loss<=0.01 and now.lives>=s.lives-0.01 and now.score+0.8<wait.score and now.lives>=wait.lives-0.01 then
+            local saved=wait.time-now.time
+            local savedReal=saved/math.max(0.01,s.speed or 1)
+            if savedReal>os.clock()-started+0.15 then
+                local threat=0
+                for _,e in pairs(s.enemies or {}) do threat+=e.hp+(e.shield or 0) end
+                local plan=now.plan
+                now.plan=nil wait.plan=nil
+                return {allowed=true,reason="verified_immediate_skip",predictedLoss=now.loss,waitLoss=wait.loss,saved=saved,savedReal=savedReal,delay=delay,threat=threat,lives=s.lives,preparedReason=why,tested=2,now=now,wait=wait,alternatives={},bestAt=first,plan=plan}
             end
         end
         local best=wait.complete and wait or nil
