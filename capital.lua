@@ -419,6 +419,7 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
         local budget=z.cash+(wi<count and math.min((opt.reserve or 0)*math.max(250,z.cash*0.4),projected) or 0)
         local exponent=(terminal or speedFinal) and 0 or opt.priceExponent or 0.5
         local shortlist={}
+        local groupOptions={}
         local function offer(item)
             local n=#shortlist
             if n>=24 and item.rank<=shortlist[n].rank then return end
@@ -452,6 +453,9 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
                             local item={v=t,pos=pos,step=step,goal=goal,query=opt.vectorQuery or 0,rank=rank,cost=cost,delay=delay}
                             if rank>bestRank then bestRank=rank best=item end
                             if urgentMode or branchActive then offer(item) end
+                            if opt.groupPlacement and (not groupOptions[pos] or item.rank>groupOptions[pos].rank) then
+                                groupOptions[pos]=item
+                            end
                         elseif rank>waitRank then waitRank=rank end
                     end
                 end
@@ -523,6 +527,200 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
             end
         end
         if wi<count and not emergency and not urgentMode and #z.towers>0 and z.cash>200 and waitRank>bestRank*(opt.portfolioWait or 1.35) then return end
+        -- Bounded two-investment lookahead. The screening model allocates
+        -- each tower's firing time to one sampled enemy per time bucket.
+        -- It is a proposal generator; the full discrete wave replay decides.
+        local function groupChoice()
+            if not opt.groupPlacement or not best or z.cash<base.cost*2 then return nil end
+            local options={}
+            for _,item in pairs(groupOptions) do options[#options+1]=item end
+            table.sort(options,function(a,b)
+                if a.rank~=b.rank then return a.rank>b.rank end
+                if a.pos.X~=b.pos.X then return a.pos.X<b.pos.X end
+                if a.pos.Z~=b.pos.Z then return a.pos.Z<b.pos.Z end
+                return a.pos.Y<b.pos.Y
+            end)
+            local pool,places,upgrades={},0,0
+            for _,item in ipairs(options) do
+                if item.v and upgrades<4 then
+                    upgrades+=1 pool[#pool+1]=item
+                elseif not item.v and places<6 then
+                    places+=1 pool[#pool+1]=item
+                end
+                if #pool>=10 then break end
+            end
+            if #pool<2 then return nil end
+            local samples={}
+            local seen={}
+            local function addSample(e,i,dist,spawn,weight,hp)
+                if not i or not e or e.air or #samples>=6 then return end
+                local speed=math.max(0.1,e.speed or 1)
+                local d=math.max(0,dist or 0)
+                local h=math.max(1,hp or (e.hp+(e.shield or 0)))
+                if spawn>=20 then return end
+                samples[#samples+1]={i=i,e=e,d=d,spawn=spawn,hp=h,speed=speed,weight=weight}
+            end
+            table.sort(threats,function(a,b)
+                if a.rank~=b.rank then return a.rank>b.rank end
+                return tostring(a.e.id)<tostring(b.e.id)
+            end)
+            for _,q in ipairs(threats) do
+                local tag=q.i..":"..math.floor(q.dist/12)
+                if not seen[tag] then
+                    seen[tag]=true
+                    addSample(q.e,q.i,q.dist,0,1.3,q.hp)
+                    if #samples>=3 then break end
+                end
+            end
+            -- Sample actual scheduled events, not a fictional constant stream.
+            -- One representative per variant, keeping the earliest event.
+            local function future(index,shift)
+                local f=c.forecast.wave(index)
+                if not f then return end
+                local picked={}
+                for _,ev in ipairs(f.events or {}) do
+                    local e=ev.enemy
+                    local i=identify(e)
+                    local at=shift+(ev.at or 0)
+                    if i and not e.air and at>=0 and at<20 and not picked[i] then
+                        picked[i]=true
+                        addSample(e,i,0,at,index==wi and 0.9 or 0.65)
+                        if #samples>=6 then return end
+                    end
+                end
+            end
+            if wi>0 then future(wi,-age) end
+            if wi<count and #samples<6 then
+                local wait=wi==0 and math.max(0,(c.economy.config.SetUpTime or 15)-age)
+                    or math.max(0,math.max(20.25,w and w.last or 0)-age)
+                future(wi+1,wait)
+            end
+            if #samples==0 then return nil end
+            local bins,dt=12,2
+            local function matrix(pos,st,delay,old)
+                local result={}
+                local geom=shape(pos,st,pause)
+                local prior=old and shape(pos,old,pause)
+                local k=key(st)
+                local oldKey=old and key(old)
+                local function damage(g,sk,q,lo,hi)
+                    if not g or hi<=lo then return 0 end
+                    local from=q.d+q.speed*math.max(0,lo-q.spawn)
+                    local to=q.d+q.speed*math.max(0,hi-q.spawn)
+                    if from>=route.length then return 0 end
+                    local function overlap(p)
+                        local total=0
+                        if p then
+                            for _,v in ipairs(p.windows) do
+                                total+=math.max(0,math.min(v.b,to)-math.max(v.a,from))
+                            end
+                        end
+                        return total
+                    end
+                    local ratio=math.max(0.1,types[q.i].speed or 1)/q.speed
+                    return (overlap(g.gun)*rate[sk][q.i]+overlap(g.grenade)*abilityRate[sk][q.i])*ratio
+                end
+                for b=1,bins do
+                    local row={}
+                    for j,q in ipairs(samples) do
+                        local lo=math.max((b-1)*dt,q.spawn,delay)
+                        local hi=b*dt
+                        local d=damage(geom,k,q,lo,hi)
+                        if old then d-=damage(prior,oldKey,q,lo,hi) end
+                        row[j]=math.max(0,d)
+                    end
+                    result[b]=row
+                end
+                return result
+            end
+            local function residual()
+                local hp={}
+                for j,q in ipairs(samples) do hp[j]=q.hp end
+                return hp
+            end
+            local function apply(row,hp,b)
+                local chosen,rank
+                for j,q in ipairs(samples) do
+                    local d=math.min(hp[j],row[j] or 0)
+                    if d>0 and q.spawn<b*dt then
+                        local v=d*q.weight/math.max(1,q.hp)
+                        if not rank or v>rank then chosen,rank=j,v end
+                    end
+                end
+                if chosen then
+                    local d=math.min(hp[chosen],row[chosen])
+                    hp[chosen]-=d
+                    return chosen,d
+                end
+            end
+            local baselineRows={}
+            local hp=residual()
+            local towerRows={}
+            for _,t in ipairs(z.towers) do
+                pause()
+                towerRows[#towerRows+1]=matrix(t.pos,t.st,math.max(0,(t.stunUntil or 0)-z.time))
+            end
+            for b=1,bins do
+                local row={}
+                for j=1,#samples do row[j]=0 end
+                for _,m in ipairs(towerRows) do
+                    local j,d=apply(m[b],hp,b)
+                    if j then row[j]+=d end
+                end
+                baselineRows[b]=row
+            end
+            local function evaluate(a,b)
+                local remain=residual()
+                local loss=0
+                for k=1,bins do
+                    for j=1,#samples do remain[j]=math.max(0,remain[j]-baselineRows[k][j]) end
+                    if a then apply(a[k],remain,k) end
+                    if b then apply(b[k],remain,k) end
+                    local tail=0
+                    for j,q in ipairs(samples) do
+                        if q.spawn<k*dt then
+                            local fraction=remain[j]/q.hp
+                            loss+=fraction*q.weight*dt
+                            tail=math.max(tail,fraction*q.weight)
+                        end
+                    end
+                    loss+=tail*dt
+                end
+                for j,q in ipairs(samples) do loss+=remain[j]/q.hp*q.weight*8 end
+                return loss
+            end
+            local baseLoss=evaluate()
+            if baseLoss<=0.01 then return nil end
+            local rows,late,solo={},{},{}
+            local bestItem,bestGain=nil,0
+            for i,item in ipairs(pool) do
+                pause()
+                local old=item.v and item.v.st
+                rows[i]=matrix(item.pos,item.goal,item.delay,old)
+                solo[i]=baseLoss-evaluate(rows[i])
+                local score=solo[i]/(1+item.cost/math.max(1,z.cash)*0.20)
+                if score>bestGain then bestItem,bestGain=item,score end
+            end
+            local firstChoice=bestItem
+            for i,a in ipairs(pool) do
+                for j,b in ipairs(pool) do
+                    if i~=j and a.cost+b.cost<=z.cash and
+                        #z.towers+(a.v and 0 or 1)+(b.v and 0 or 1)<=cap and
+                        (a.pos-b.pos).Magnitude>=spacing-0.01 then
+                        pause()
+                        if not late[j] then late[j]=matrix(b.pos,b.goal,b.delay+0.9,b.v and b.v.st) end
+                        local gain=baseLoss-evaluate(rows[i],late[j])
+                        local score=gain/(1+(a.cost+b.cost)/math.max(1,z.cash)*0.20)
+                        if score>bestGain+0.01 and solo[i]>=-0.01 then
+                            bestGain=score firstChoice=a
+                        end
+                    end
+                end
+            end
+            if bestGain>0.02 and firstChoice then return firstChoice end
+        end
+        local group=groupChoice()
+        if group then return group end
         if branchActive and best then
             local alternative=0
             for _,item in ipairs(shortlist) do
