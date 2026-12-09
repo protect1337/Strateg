@@ -72,6 +72,12 @@ function m.new()
         if accepted then x.improvements+=1 end
         if plan and plan.ready then
             x.best=plan.time
+            x.expected={}
+            local sum=0
+            for _,h in ipairs(plan.history or {}) do
+                sum+=(h.time or 0)/1.5
+                x.expected[h.wave]=sum
+            end
             best.Text="Best simulated @1.5x: "..fmt(plan.time/1.5).."  |  "..string.format("%.0f HP",plan.routeLives or 0)
             gameTime.Text="Game time @1x: "..fmt(plan.time)
         end
@@ -81,7 +87,11 @@ function m.new()
     function x.begin()
         x.searchAt=os.clock()
     end
-    function x.phase(w,phase)
+    function x.phase(w,phase,detail)
+        if detail and detail.attempt then
+            x.trials+=1
+            attempts.Text=string.format("Trials: %d | verified: %d | improved: %d",x.trials,x.wins,x.improvements)
+        end
         if not x.locked and not x.play then status.Text=tostring(phase).." | wave "..tostring(w).."/18" end
     end
     function x.tick(s)
@@ -89,13 +99,20 @@ function m.new()
             local remaining=x.deadline and x.deadline-os.clock() or 0
             elapsed.Text="Search: "..fmt(os.clock()-x.searchAt).." | left: "..(remaining==math.huge and "unlimited" or fmt(math.max(0,remaining)))
         end
-        if s.running and not x.realAt then x.realAt=s.time end
+        if s.running and not x.realAt then x.realAt=s.time x.realWave=s.wave end
         if x.realAt and (s.running or s.outcome) then
             local t=s.time-x.realAt
             real.Text="Actual: "..fmt(t)..(s.outcome and (" | "..s.outcome) or (" | wave "..tostring(s.wave)))
-            if x.best then
+            if s.outcome and x.best then
                 local d=t-x.best/1.5
-                delta.Text=(s.outcome and "Final error: " or "vs full prediction: ")..(d>=0 and "+" or "-")..fmt(math.abs(d))
+                delta.Text="Final actual - sim: "..(d>=0 and "+" or "-")..fmt(math.abs(d))
+            elseif s.wave~=x.realWave then
+                local completed=x.realWave
+                x.realWave=s.wave
+                if x.expected and x.expected[completed] then
+                    local d=t-x.expected[completed]
+                    delta.Text="Through W"..tostring(completed)..": "..(d>=0 and "+" or "-")..fmt(math.abs(d))
+                end
             end
         end
     end
@@ -106,6 +123,7 @@ function m.new()
     end
     function x.failed(reason)
         x.started=false x.play=false x.deadline=nil
+        x.searchAt=nil
         status.Text=reason or "No verified winner. Start to retry."
     end
     return x
