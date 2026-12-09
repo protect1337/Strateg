@@ -125,7 +125,7 @@ function m.new(c)
         if not prepare(s,slice) then return end
         local init=table.clone(s)
         init.runtimeSlice=slice
-        init.firstVerified=true
+        init.firstVerified=false
         init.wave=0
         init.cash=c.economy.config.StartingCash
         init.lives=c.economy.config.StartingLives
@@ -146,7 +146,7 @@ function m.new(c)
         end
         -- JSON is optional: executors without file APIs retain the normal search.
         -- Use a map-specific cache and verify the complete replay before use.
-        local cacheName="Strateg_plan_v6_"..string.gsub(s.map,"[^%w_-]","_")..".json"
+        local cacheName="Strateg_plan_v7_"..string.gsub(s.map,"[^%w_-]","_")..".json"
         local hs=game:GetService("HttpService")
         local cacheStatus="unavailable"
         local cacheDetail="readfile_unavailable"
@@ -176,7 +176,7 @@ function m.new(c)
         if not plan then
             local first
             first,plan=search.search(init)
-            if plan and plan.ready and plan.to==#c.economy.config.Waves and plan.routeLives>=init.lives*0.80-0.01 and type(writefile)=="function" then
+            if plan and plan.ready and plan.to==#c.economy.config.Waves and plan.routeLives>=init.lives-0.01 and type(writefile)=="function" then
                 local ok=pcall(function()
                     local skipList={}
                     for wi,age in pairs(plan.skips or {}) do skipList[#skipList+1]={wave=wi,age=age} end
@@ -190,6 +190,10 @@ function m.new(c)
             end
         end
         if not plan then return end
+        if plan.ready and (plan.routeLives or 0)<init.lives-0.01 then
+            plan.ready=false plan.reason="search_budget_exhausted"
+            plan.speedConstraint="no_leak_plan_not_found"
+        end
         plan.cacheStatus=cacheStatus
         plan.cacheDetail=cacheDetail
         plan.cacheName=cacheName
