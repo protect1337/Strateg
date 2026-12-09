@@ -22,6 +22,10 @@ end
 function m.flight(origin,target)
     return 0.15+math.max(0.15,(target-origin).Magnitude/15,2*math.sqrt(math.abs(target.Y-origin.Y)/120))
 end
+local liveBias=0
+function m.configureCalibration(bias)
+    liveBias=math.clamp(tonumber(bias) or 0,-0.15,0.65)
+end
 
 function m.catalog(resources)
     local result={}
@@ -113,7 +117,8 @@ function m.rank(s,physics,los,routes,limit,offset,reserved,focus)
         local e=v.e
         if e.stunned or e.stopped then return v.p end
         if h<=1.5 and e.predicted then
-            local a,b=physics.vec(e.predicted[1]),physics.vec(e.predicted[2])
+            -- GetPredictedPosition yields path coordinates.
+            local a,b=physics.vec(e.predicted[1])+v.offset,physics.vec(e.predicted[2])+v.offset
             if h<=0.75 then return v.p:Lerp(a,math.clamp(h/0.75,0,1)) end
             return a:Lerp(b,math.clamp((h-0.75)/0.75,0,1))
         end
@@ -203,7 +208,8 @@ function m.rank(s,physics,los,routes,limit,offset,reserved,focus)
             local function evaluate(v,wait)
                 local initial=position(v,wait)
                 if not initial or (initial-origin).Magnitude>spec.range then return nil end
-                local flight=m.flight(origin,initial)
+                local baseFlight=m.flight(origin,initial)
+                local flight=math.max(0.15,baseFlight+liveBias)
                 local h=wait+flight
                 local lead=position(v,h)
                 if not lead then return nil end
@@ -236,7 +242,7 @@ function m.rank(s,physics,los,routes,limit,offset,reserved,focus)
                     metrics.dyingTarget=(metrics.dyingTarget or 0)+1
                     return nil
                 end
-                return {predictedImpactHP=targetHP,kind="ability",id=id,name=name,target=v.e.id,score=robust+4*finishGain,flight=flight,fixedValue=fixed,trackedValue=tracked,incrementalDamage=robust,hitCount=count,finishGain=finishGain,hits=hits,reason="marginal_grenade",aimRange=spec.range,radius=radius,damage=damage,cooldown=spec.cooldown,estimated=spec.estimated,independent=spec.independent}
+                return {baseFlight=baseFlight,predictedImpactHP=targetHP,kind="ability",id=id,name=name,target=v.e.id,score=robust+4*finishGain,flight=flight,fixedValue=fixed,trackedValue=tracked,incrementalDamage=robust,hitCount=count,finishGain=finishGain,hits=hits,reason="marginal_grenade",aimRange=spec.range,radius=radius,damage=damage,cooldown=spec.cooldown,estimated=spec.estimated,independent=spec.independent}
             end
             local best=currentValid and evaluate(current,0) or nil
             -- A custom ability query is not the ordinary gun target. The target
@@ -275,8 +281,15 @@ function m.rank(s,physics,los,routes,limit,offset,reserved,focus)
             if best then
                 local laterTarget=enemies[best.target]
                 local later=laterTarget and evaluate(laterTarget,0.75) or nil
-                -- Waiting for a group is worthwhile only when it clearly beats firing now.
-                if later and best.kind=="ability" and later.score>best.score*1.35+10 then metrics.lowValue+=1
+                if best.kind=="ability" and laterTarget then
+                    for _,wait in ipairs({0.5,1.0,1.5}) do
+                        if os.clock()-began>0.003 then break end
+                        local candidate=evaluate(laterTarget,wait)
+                        if candidate and (not later or candidate.score>later.score) then later=candidate end
+                    end
+                end
+                local finishing=best.predictedImpactHP>0 and best.hits[best.target] and best.hits[best.target]>=best.predictedImpactHP-0.01
+                if later and best.kind=="ability" and not finishing and later.score>best.score*1.25+8 then metrics.lowValue+=1
                 else out[#out+1]=best end
             else metrics.lowValue+=1 end
         end
