@@ -1,6 +1,6 @@
 local rs = game:GetService("RunService")
 local rep = game:GetService("ReplicatedStorage")
-local base = "https://raw.githubusercontent.com/protect1337/Strateg/d3e52c4a287fd83872f04c91cee55c4b12580b10/"
+local base = "https://raw.githubusercontent.com/protect1337/Strateg/42c394bf92dfbc9fdaa8463d40b3c2b9b3d1f9ed/"
 
 local function load(name)
     local src = game:HttpGet(base .. name .. ".lua")
@@ -21,6 +21,7 @@ local ok, err = xpcall(function()
         capital = load("capital"),
         ability = load("ability"),
         learner = load("learner").new(log),
+        control = load("control").new(),
         goodskip = load("goodskip"),
         path = require(common.PathHandler),
         map = require(common.MapHandler),
@@ -33,7 +34,7 @@ local ok, err = xpcall(function()
     ctx.forecast = load("forecast").new(ctx)
     ctx.strategy = load("strategy")
     assert(ctx.strategy.version=="adaptive-v41","strategy version mismatch: "..tostring(ctx.strategy.version))
-    print("[Strateg] Easy speed v9.2 | wave beam | verified winner refinement | deadline rescue")
+    print("[Strateg] Easy speed v10 | wave beam | verified winner refinement | deadline rescue")
     ctx.tactics = load("tactics").new(ctx)
     log.record("forecast", {event = "catalog", waves = ctx.forecast.catalog()})
     local executor = load("executor").new(common, reader, ctx, log)
@@ -153,7 +154,7 @@ local ok, err = xpcall(function()
         end
     end
 
-    log.record("decisions", {stage = "startup", mode = "auto", difficulty = "Easy", players = 1, moduleRevision = base, optimization = "easy-speed-v9.2"})
+    log.record("decisions", {stage = "startup", mode = "auto", difficulty = "Easy", players = 1, moduleRevision = base, optimization = "easy-speed-v10"})
     connection = rs.Heartbeat:Connect(function(dt)
         elapsed += dt
         frames+=1 frameTime+=dt frameMax=math.max(frameMax,dt)
@@ -179,6 +180,7 @@ local ok, err = xpcall(function()
             maintainSpeed(snap)
             reconcile(snap)
             ctx.learner.observe(snap)
+            ctx.control.tick(snap)
             readerMs=(os.clock()-readAt)*1000
             if not prev or snap.time-prev.time>=0.4 or snap.wave~=prev.wave or snap.phase~=prev.phase or snap.outcome then
                 local observedAt=os.clock()
@@ -194,7 +196,7 @@ local ok, err = xpcall(function()
                 return
             end
             if snap.voting and snap.playerCount == 1 then
-                if preflightMap ~= snap.map and rejectedMap~=snap.map and not scanning and snap.map and snap.spawnIndices and #snap.spawnIndices > 0 and os.clock()>=retryScanAt then
+                if ctx.control.started and preflightMap ~= snap.map and rejectedMap~=snap.map and not scanning and snap.map and snap.spawnIndices and #snap.spawnIndices > 0 and os.clock()>=retryScanAt then
                     scanning = true
                     voted = false
                     readySent = false
@@ -249,7 +251,8 @@ local ok, err = xpcall(function()
                                 if perf then print(string.format("[Strateg] preflight CPU %.2fs | peak slice %.2fms | yields %d",perf.cpuSeconds,perf.peakSliceMs,perf.yields)) end
                                 if not plan.ready or plan.to~=#ctx.economy.config.Waves then
                                     if plan.reason=="search_budget_exhausted" then
-                                        rejectedMap=snap.map
+                                        ctx.control.failed("No verified winner. Start to retry.")
+                                        rejectedMap=nil
                                         print(string.format("[Strateg] NOT READY | search budget exhausted | %d attempts | reached %d/%d | HP %.1f",plan.attempts or 0,plan.to or 0,#ctx.economy.config.Waves,plan.lives or 0))
                                     else
                                         retryScanAt=os.clock()+0.5
@@ -259,6 +262,7 @@ local ok, err = xpcall(function()
                                     return
                                 end
                                 print(string.format("[Strateg] READY 100%% | 18/18 | HP %.1f | route HP %.1f | attempts %d",plan.lives,plan.routeLives or plan.lives,plan.attempts or 0))
+                                ctx.control.lock()
                                 preflightMap = snap.map
                                 votes = nil
                                 difficultyVote:FireServer(easy)
@@ -273,6 +277,7 @@ local ok, err = xpcall(function()
                         end,debug.traceback)
                         if not success then
                             retryScanAt=os.clock()+1
+                            ctx.control.failed("Search error. See console. Start to retry.")
                             errorLog("preflight",problem)
                             print("[Strateg] NOT READY | preflight error: "..tostring(problem))
                         end
