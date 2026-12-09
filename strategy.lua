@@ -1217,7 +1217,9 @@ function m.new(c,routes,los,spots,initSlice)
                     local st=t.st
                     local g=t.grenadeSpec
                     if not g and not t.liveAbility and st.path2>=4 then g=grenadeSpec(st) t.grenadeSpec=g end
-                    if g and not g.manual and not g.passive and not g.custom and z.time>=t.active and z.time>=(t.stunUntil or 0) and z.time+1e-6>=(t.grenadeAt or 0) then
+                    -- Live execution serializes ability requests, with a
+                    -- minimum real-time interval and snapshot quantization.
+                    if g and not g.manual and not g.passive and not g.custom and z.time>=t.active and z.time>=(t.stunUntil or 0) and z.time+1e-6>=math.max(t.grenadeAt or 0,z.nextGrenade or 0) then
                         t.grenadeAt=z.time+0.25
                         local target
                         local p=profile(t.pos,g.range,idx,slice,g.independent==true)
@@ -1264,6 +1266,7 @@ function m.new(c,routes,los,spots,initSlice)
                                 if useful>0 then
                                     fires[#fires+1]={grenade=true,pos=pos,lead=lead,at=z.time+flight,radius=radius,damage=damage,kind=g.kind}
                                     t.grenadeAt=z.time+g.cooldown
+                                    z.nextGrenade=z.time+0.30
                                     z.grenadeCount=(z.grenadeCount or 0)+1
                                 end
                             end
@@ -1625,7 +1628,7 @@ function m.new(c,routes,los,spots,initSlice)
     end
     -- Persist only the proposed move schedule, never simulator state or checkpoints.
     -- A cached schedule must pass the same full replay on every current route.
-    function x.verifyCached(s,entry)
+    function x.verifyCached(s,entry,rebaseline)
         if type(entry)~="table" or type(entry.moves)~="table" or #entry.moves==0 or #entry.moves>5000 or type(entry.policy)~="table" or type(entry.skips)~="table" then return nil end
         local began=os.clock()
         local policy=table.clone(entry.policy)
@@ -1684,7 +1687,9 @@ function m.new(c,routes,los,spots,initSlice)
             verifiedRoutes[idx]=cps
             checks[#checks+1]={route=idx,complete=true,lives=v.lives,earlyLoss=v.earlyLoss,remaining=v.remaining,replayed=v.replayed}
         end
-        if not chosen or type(entry.time)~="number" or robustTime>entry.time+1 then return nil end
+        if not chosen or type(entry.time)~="number" or (not rebaseline and robustTime>entry.time+1) then return nil end
+        -- A model revision can change the predicted duration. This flag
+        -- never waives complete replay, full HP, or ledger verification.
         chosen.moves=entry.moves chosen.skips=skips chosen.policy=policy
         chosen.ready=true chosen.routeLives=worst chosen.checks=checks chosen.abilityReplay=true
         chosen.time=robustTime chosen.realTime=robustTime/1.5
