@@ -151,7 +151,7 @@ function m.new(c)
         end
         -- JSON is optional: executors without file APIs retain the normal search.
         -- Use a map-specific cache and verify the complete replay before use.
-        local cacheName="Strateg_plan_v9_"..string.gsub(s.map,"[^%w_-]","_")..".json"
+        local cacheName="Strateg_plan_v10_1_"..string.gsub(s.map,"[^%w_-]","_")..".json"
         local hs=game:GetService("HttpService")
         local cacheStatus="unavailable"
         local cacheDetail="readfile_unavailable"
@@ -184,7 +184,7 @@ function m.new(c)
         local seed,source=c.learner.seed(mapKey)
         local kept=plan and search.capturePrepared(plan)
         if seed then
-            local ok,baseline=pcall(search.verifyCached,init,seed)
+            local ok,baseline=pcall(search.verifyCached,init,seed,true)
             if ok and baseline and baseline.ready and (not plan or baseline.time<plan.time) then
                 plan=baseline
                 kept=search.capturePrepared(plan)
@@ -220,9 +220,9 @@ function m.new(c)
                     pcall(function() writefile(cacheName,hs:JSONEncode(bestEntry)) end)
                 end
             end
-            control.update(plan,nil,false,"Verified baseline")
             control.wins=math.max(1,control.wins)
             control.update(plan,nil,false,"Verified baseline")
+            control.previousActual=archive.champion and archive.champion.seconds
             saveBest()
             while not control.play do
                 if cancel and cancel() then return end
@@ -235,7 +235,12 @@ function m.new(c)
                     for _,h in ipairs(plan.history or {}) do
                         if h.wave>0 then ranked[#ranked+1]={wave=h.wave,time=h.time} end
                     end
-                    table.sort(ranked,function(a,b) return a.time>b.time end)
+                    table.sort(ranked,function(a,b)
+                        local aa=a.time+c.learner.wavePriority(a.wave)*1.5
+                        local bb=b.time+c.learner.wavePriority(b.wave)*1.5
+                        if aa==bb then return a.wave>b.wave end
+                        return aa>bb
+                    end)
                     local focus=iteration%4==0 and (1+(iteration*7)%#c.economy.config.Waves)
                         or ranked[1+math.floor(iteration/4)%math.max(1,math.min(8,#ranked))]
                     if type(focus)=="table" then focus=focus.wave end
