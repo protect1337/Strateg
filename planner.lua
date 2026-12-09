@@ -148,7 +148,7 @@ function m.new(c)
         end
         -- JSON is optional: executors without file APIs retain the normal search.
         -- Use a map-specific cache and verify the complete replay before use.
-        local cacheName="Strateg_plan_v8_"..string.gsub(s.map,"[^%w_-]","_")..".json"
+        local cacheName="Strateg_plan_v9_"..string.gsub(s.map,"[^%w_-]","_")..".json"
         local hs=game:GetService("HttpService")
         local cacheStatus="unavailable"
         local cacheDetail="readfile_unavailable"
@@ -175,7 +175,31 @@ function m.new(c)
             end
         end
         if cancel and cancel() then return end
+        local learningMode=plan and "cached" or "search"
+        local archive=c.learner.open(mapKey)
+        local seed,source=c.learner.seed(mapKey)
+        if seed then
+            local ok,baseline=pcall(search.verifyCached,init,seed)
+            if ok and baseline then
+                plan=baseline
+                learningMode=source
+                cacheStatus="verified_hit" cacheDetail=source
+                if source=="champion" and archive.runs%2==1 then
+                    local focus=c.learner.focus(#c.economy.config.Waves)
+                    local worked,trial=pcall(search.evolve,init,seed,focus,math.floor(archive.runs/2))
+                    if worked and trial and trial.ready and trial.time<=baseline.time*1.03 then
+                        plan=trial learningMode="evolution"
+                    else
+                        local restored,champ=pcall(search.verifyCached,init,seed)
+                        plan=restored and champ or nil
+                        learningMode="champion"
+                    end
+                end
+            end
+        end
+        if cancel and cancel() then return end
         if not plan then
+            learningMode="search"
             local first
             first,plan=search.search(init)
             if plan and plan.ready and plan.to==#c.economy.config.Waves and plan.routeLives>=init.lives-0.01 and type(writefile)=="function" then
@@ -201,7 +225,11 @@ function m.new(c)
         plan.cacheName=cacheName
         local tailCPU=math.max(0,os.clock()-began)
         plan.preflightPerformance={mode="turbo",cpuSeconds=cpu+tailCPU,peakSliceMs=math.max(peak,tailCPU)*1000,yields=yields,targetSliceMs=50}
-        if plan.ready and plan.to==#c.economy.config.Waves then rollout=plan cursor=1 end
+        if plan.ready and plan.to==#c.economy.config.Waves then
+            rollout=plan cursor=1
+            plan.learningMode=learningMode
+            c.learner.begin(plan,mapKey,learningMode)
+        end
         return plan
     end
 
