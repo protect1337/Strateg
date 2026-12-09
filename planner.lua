@@ -27,9 +27,9 @@ function m.new(c)
             -- A normal 60 FPS frame is ~16.7ms. The old 6-12ms thresholds
             -- throttled even healthy clients to sub-millisecond slices.
             if j.kind=="skip" then
-                j.budget=frame>0.030 and 0.001 or frame>0.022 and 0.002 or 0.0045
+                j.budget=frame>0.030 and 0.001 or frame>0.022 and 0.002 or frame>0.012 and 0.0045 or 0.007
             elseif j.kind=="final_invest" then
-                j.budget=frame>0.030 and 0.0006 or frame>0.022 and 0.0012 or 0.002
+                j.budget=frame>0.030 and 0.0006 or frame>0.022 and 0.0012 or frame>0.012 and 0.002 or 0.004
             else
                 j.budget=j.shortRescue and (frame>0.012 and 0.0006 or frame>0.008 and 0.001 or 0.0018)
                     or (frame>0.010 and 0.0003 or frame>0.006 and 0.00045 or 0.00075)
@@ -146,7 +146,7 @@ function m.new(c)
         end
         -- JSON is optional: executors without file APIs retain the normal search.
         -- Use a map-specific cache and verify the complete replay before use.
-        local cacheName="Strateg_plan_v3_"..string.gsub(s.map,"[^%w_-]","_")..".json"
+        local cacheName="Strateg_plan_v6_"..string.gsub(s.map,"[^%w_-]","_")..".json"
         local hs=game:GetService("HttpService")
         local cacheStatus="unavailable"
         local plan
@@ -170,7 +170,7 @@ function m.new(c)
         if not plan then
             local first
             first,plan=search.search(init)
-            if plan and plan.ready and plan.to==#c.economy.config.Waves and plan.routeLives>=init.lives-0.01 and type(writefile)=="function" then
+            if plan and plan.ready and plan.to==#c.economy.config.Waves and plan.routeLives>=init.lives*0.80-0.01 and type(writefile)=="function" then
                 local ok=pcall(function()
                     local skipList={}
                     for wi,age in pairs(plan.skips or {}) do skipList[#skipList+1]={wave=wi,age=age} end
@@ -765,7 +765,9 @@ function m.new(c)
             if gain<=0 or cost>s.cash or not action or action.kind=="upgrade" and not valid(action,s) then return end
             -- Retain capital for another useful action rather than spending the
             -- whole balance on a similar marginal score.
-            local rank=gain/(1+cost/math.max(1,s.cash)*0.5)
+            -- Favor damage delivered soon; late expensive chains still pay
+            -- a capital penalty when they would consume most available cash.
+            local rank=gain/(1+cost/math.max(1,s.cash)*0.35)
             if not best or rank>best.rank then best={action=pack(action),goal=goal,rank=rank,gain=gain,cost=cost} end
         end
         local function delay(a,b)
@@ -1033,7 +1035,7 @@ function m.new(c)
             and s.waveAge+3.5*(s.speed or 1)>=w.last+0.25
             and next(s.enemies)~=nil
         if not job and not skip.allowed and not errorMessage then
-            if liveFinal and not endSoon and not urgent and not queued and not finalGoal and #ts>0 and s.cash>=minInvestment and s.time-lastFinalSpend>=0.35 then
+            if liveFinal and not endSoon and not urgent and not queued and not finalGoal and #ts>0 and s.cash>=minInvestment and s.time-lastFinalSpend>=0.20 then
                 lastFinalSpend=s.time
                 launch("final_invest",s,function() return finalInvestment(s,ts) end)
             elseif urgent and s.time-lastEmergency>=(nearest<=12 and 0.35 or 1) and (emergencyKey~=lastEmergencyKey or s.time-lastEmergency>=(nearest<=12 and 0.65 or 2)) then
