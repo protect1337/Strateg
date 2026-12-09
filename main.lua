@@ -1,6 +1,6 @@
 local rs = game:GetService("RunService")
 local rep = game:GetService("ReplicatedStorage")
-local base = "https://raw.githubusercontent.com/protect1337/Strateg/dc5976a90ef65c3f3e0d9f339db9dde9ea4c6d93/"
+local base = "https://raw.githubusercontent.com/protect1337/Strateg/b80e10d9a5c79aaff35faffd54710726c3ab30b1/"
 
 local function load(name)
     local src = game:HttpGet(base .. name .. ".lua")
@@ -20,6 +20,7 @@ local ok, err = xpcall(function()
         placement = load("placement"),
         capital = load("capital"),
         ability = load("ability"),
+        learner = load("learner").new(log),
         goodskip = load("goodskip"),
         path = require(common.PathHandler),
         map = require(common.MapHandler),
@@ -32,7 +33,7 @@ local ok, err = xpcall(function()
     ctx.forecast = load("forecast").new(ctx)
     ctx.strategy = load("strategy")
     assert(ctx.strategy.version=="adaptive-v41","strategy version mismatch: "..tostring(ctx.strategy.version))
-    print("[Strateg] Easy speed v8 | wave beam | verified winner refinement | deadline rescue")
+    print("[Strateg] Easy speed v9 | wave beam | verified winner refinement | deadline rescue")
     ctx.tactics = load("tactics").new(ctx)
     log.record("forecast", {event = "catalog", waves = ctx.forecast.catalog()})
     local executor = load("executor").new(common, reader, ctx, log)
@@ -152,7 +153,7 @@ local ok, err = xpcall(function()
         end
     end
 
-    log.record("decisions", {stage = "startup", mode = "auto", difficulty = "Easy", players = 1, moduleRevision = base, optimization = "easy-speed-v8"})
+    log.record("decisions", {stage = "startup", mode = "auto", difficulty = "Easy", players = 1, moduleRevision = base, optimization = "easy-speed-v9"})
     connection = rs.Heartbeat:Connect(function(dt)
         elapsed += dt
         frames+=1 frameTime+=dt frameMax=math.max(frameMax,dt)
@@ -177,6 +178,7 @@ local ok, err = xpcall(function()
             snap=state.publish(snap)
             maintainSpeed(snap)
             reconcile(snap)
+            ctx.learner.observe(snap)
             readerMs=(os.clock()-readAt)*1000
             if not prev or snap.time-prev.time>=0.4 or snap.wave~=prev.wave or snap.phase~=prev.phase or snap.outcome then
                 local observedAt=os.clock()
@@ -405,6 +407,7 @@ local ok, err = xpcall(function()
                                         end
                                     elseif a.kind=="ability" and not executor.abilityBusy(a.id) and executor.available(a) then
                                         if executor.run(a,now) then
+                                            ctx.learner.cast(a,now)
                                             local impact=now.time+a.flight/math.max(1,now.speed or 1)
                                             reservedGrenades[#reservedGrenades+1]={impact=impact,untilTime=impact+0.3,hits=a.hits}
                                             abilityNext=now.time+0.15
