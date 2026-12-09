@@ -1584,6 +1584,14 @@ function m.new(c,routes,los,spots,initSlice)
                 return {allowed=true,reason="verified_immediate_skip",predictedLoss=now.loss,waitLoss=wait.loss,saved=saved,savedReal=savedReal,delay=delay,threat=threat,lives=s.lives,preparedReason=why,tested=2,now=now,wait=wait,alternatives={},bestAt=first,plan=plan}
             end
         end
+        -- Unsafe immediate skip: recheck the fresh state instead of spending
+        -- the rest of the window simulating speculative later transitions.
+        if not now.complete or now.loss>0.01 then
+            local threat=0
+            for _,e in pairs(s.enemies or {}) do threat+=e.hp+(e.shield or 0) end
+            now.plan=nil wait.plan=nil
+            return {allowed=false,reason="unsafe_now_recheck",predictedLoss=now.loss,waitLoss=wait.loss,delay=delay,threat=threat,lives=s.lives,preparedReason=why,tested=2,now=now,wait=wait}
+        end
         local best=wait.complete and wait or nil
         local function consider(v)
             if v and v.complete and (not best or v.score<best.score) then best=v end
