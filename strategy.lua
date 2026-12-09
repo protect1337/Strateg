@@ -236,10 +236,11 @@ function m.new(c,routes,los,spots,initSlice)
     local stressEarlyLimit=cfg.StartingLives*0.15
     -- Easy speed objective: reserve 80% of starting HP for model error.
     -- Below the floor a winner remains a fallback, not a preferred speedrun.
-    local speedFloor=cfg.StartingLives*0.80
+    local speedFloor=cfg.StartingLives
     local function speedRank(time,lives,earlyLoss,moves)
-        return time+math.max(0,speedFloor-lives)*10
-            +math.max(0,(earlyLoss or 0)-earlyLimit)*4+(moves or 0)*0.001
+        -- A no-leak winner is a feasible solution. Among those solutions,
+        -- compare elapsed simulation time, not cash, HP margin or move count.
+        return time+math.max(0,speedFloor-lives)*10000
     end
     local function settings(policy,wi)
         local a=policy
@@ -1342,7 +1343,7 @@ function m.new(c,routes,los,spots,initSlice)
                     if override~=nil then target=override>=0 and override or nil
                     elseif opt.fast then target=math.max(20.25,(opt.earlySkip and 20.25 or (w.last or 0)+0.5))+(opt.skipDelay or 0) end
                 end
-                if target and age+1e-6>=target and opt.vectorMode and not replay and not currentLive and not (policy.skipAges and policy.skipAges[wi]~=nil) then
+                if target and age+1e-6>=target and opt.vectorMode and not opt.speedPlacement and not replay and not currentLive and not (policy.skipAges and policy.skipAges[wi]~=nil) then
                     local remaining=0
                     for _,e in ipairs(z.enemies) do remaining+=e.hp+(e.shield or 0) end
                     if remaining>math.max(100,(w.hp+w.shield)*(opt.skipResidual or 0.18)) then target=nil end
@@ -1714,7 +1715,7 @@ function m.new(c,routes,los,spots,initSlice)
         local improvedAt=0
         local bestRank=-math.huge
         local function policyKey(p)
-            local fields={"allocator","vectorMode","throughputMode","crowdFactor","branchPick","branchStart","urgentRisk","batchUpgrades","deadlineMode","contention","siteBias","emergencySpend","reserve","liveWeight","investInterval","skipResidual","hpExponent","saturation","saturationPower","vectorQuery","capitalMode","capitalHorizon","lookAhead","priceExponent","timeWeight","portfolioWait","risk","siteBreadth","fast","earlySkip","skipDelay","querySearch","commitChain","focusType","focusWeight"}
+            local fields={"allocator","vectorMode","throughputMode","crowdFactor","branchPick","branchStart","urgentRisk","batchUpgrades","deadlineMode","contention","siteBias","speedPlacement","speedWeight","emergencySpend","reserve","liveWeight","investInterval","skipResidual","hpExponent","saturation","saturationPower","vectorQuery","capitalMode","capitalHorizon","lookAhead","priceExponent","timeWeight","portfolioWait","risk","siteBreadth","fast","earlySkip","skipDelay","querySearch","commitChain","focusType","focusWeight"}
             local key={tostring(p.cancelEarly),tostring(p.grenades),tostring(p.grenadeScale)}
             for w=0,maxWave do
                 local v=settings(p,w)
@@ -1729,9 +1730,11 @@ function m.new(c,routes,los,spots,initSlice)
         local repairAttempts=0
         local function stopSearch()
             if not best then return false end
-            if s.firstVerified then return true end
-            if best.routeLives>=cfg.StartingLives-0.01 and best.time<=720 then return true end
-            return attempts-firstWinAttempt>=12 or (attempts>firstWinAttempt and os.clock()-firstWinAt>=25)
+            local elapsed=os.clock()-began
+            if best.routeLives>=speedFloor-0.01 then
+                return attempts-firstWinAttempt>=4 or os.clock()-firstWinAt>=6 or elapsed>=45
+            end
+            return attempts-firstWinAttempt>=16 or elapsed>=80
         end
         local function weakestLate(v)
             local worst,loss=math.max(1,v.to),0
@@ -1886,6 +1889,8 @@ function m.new(c,routes,los,spots,initSlice)
             patch.batchUpgrades=true
             patch.vectorMode=true
             patch.throughputMode=k~=4
+            patch.speedPlacement=k~=4
+            patch.speedWeight=({2.8,1.8,4.0,0,3.5,2.2})[(k-1)%6+1]
             patch.crowdFactor=({0.4,0.8,1,0.6,0.65,0.9})[(k-1)%6+1]
             patch.hpExponent=({0.0,0.25,0.5,0.35,0.2,0.6})[(k-1)%6+1]
             patch.priceExponent=({-0.18,0.05,0.25,0.12,0.4,0.0})[(k-1)%6+1]
@@ -1902,9 +1907,9 @@ function m.new(c,routes,los,spots,initSlice)
             patch.branchStart=patch.branchPick and from or nil
             -- Add one aggressive (but post-spawn) skip candidate to the beam.
             -- The original conservative branch remains available.
-            patch.fast=k==5 or k==3
-            patch.skipResidual=k==3 and 0.30 or 0.08
-            patch.skipDelay=k==3 and 0 or 5
+            patch.fast=k~=4
+            patch.skipResidual=k==4 and 0.08 or 1
+            patch.skipDelay=({0,2,0,5,0,3})[(k-1)%6+1]
             patch.earlySkip=false
             patch.investInterval=1.25
             p.repairs[#p.repairs+1]=patch
@@ -2002,7 +2007,10 @@ function m.new(c,routes,los,spots,initSlice)
             p.commitChain=true
             p.priceExponent=({-0.1,0.05,0.22,0.45})[i%4+1]
             p.reserve=({0,2,4,8})[i%4+1]
-            p.fast=false
+            p.speedPlacement=i%2==1
+            p.speedWeight=i%3==0 and 4 or 2.8
+            p.fast=p.speedPlacement
+            p.earlySkip=false p.skipDelay=0 p.skipResidual=1
             if s.cancel and s.cancel() then return end
             if os.clock()-began>=35 then break end
             if not evaluate(p,i,math.min(8,#vectorRoots),"deadline seed") then return end
@@ -2150,13 +2158,13 @@ function m.new(c,routes,los,spots,initSlice)
         local refinementBegan=os.clock()
         local refinementAccepted=0
         -- Cold-start latency is part of the end-to-end objective.
-        local refinementLimit=math.min(4,math.max(0,90-(refinementBegan-began)))
+        local refinementLimit=math.min(8,math.max(0,90-(refinementBegan-began)))
         refinementTimeLimit=firstWinnerTime+math.min(30,firstWinnerTime*0.035)
         refining=true
         for k=1,8 do
             if not bestSearchNode or os.clock()-refinementBegan>=refinementLimit then break end
             if s.cancel and s.cancel() then return end
-            if best.routeLives>=cfg.StartingLives-0.01 and best.time<=720 then break end
+            -- No arbitrary time target: refine the measured slow waves.
             local parent=bestSearchNode
             local worstWave,worstLoss=1,0
             local focusType,focusLoss=nil,0
@@ -2183,7 +2191,9 @@ function m.new(c,routes,los,spots,initSlice)
                     patch.from=wi patch.to=wi
                     patch.vectorMode=true patch.batchUpgrades=true
                     patch.throughputMode=true patch.commitChain=true
-                    patch.reserve=0 patch.capitalHorizon=({25,35,45,55})[math.floor((k+1)/2)]
+                    patch.reserve=0 patch.capitalHorizon=({20,25,30,40})[math.floor((k+1)/2)]
+                    patch.speedPlacement=true patch.speedWeight=({4,6,2.5,3.5})[math.floor((k+1)/2)]
+                    patch.fast=true patch.earlySkip=false patch.skipDelay=0 patch.skipResidual=1
                     patch.lookAhead=2 patch.deadlineMode=true patch.emergencySpend=true
                     patch.timeWeight=math.max(1.0,patch.timeWeight or 0)
                     patch.liveWeight=math.max(1.0,patch.liveWeight or 0)
@@ -2244,7 +2254,7 @@ function m.new(c,routes,los,spots,initSlice)
             -- Timeout is not a reason to discard an already verified winner.
             if not ok then break end
             if best~=previous then refinementAccepted+=1 end
-            if best==previous and os.clock()-candidateStart>=1 then break end
+            -- Keep exploring while the bounded refinement budget remains.
         end
         refining=false
         local plan=assert(best,"search ended without a validated plan")
@@ -2255,7 +2265,7 @@ function m.new(c,routes,los,spots,initSlice)
         -- Reuse the checkpoints from the exact successful route replays.
         -- Do not simulate the same winning moves a third time.
         prepared=bestPrepared
-        plan.model="adaptive_v41_deadline_rescue"
+        plan.model="v7_time_to_damage"
         plan.beamRuns=beamRuns plan.beamReached=beamReached plan.beamReused=beamReused
         plan.searchMode=s.firstVerified and "first_verified" or "optimize"
         plan.reusedVerifiedCheckpoints=prepared~=nil
