@@ -146,7 +146,7 @@ function m.new(c)
                 detail.attemptYields=yields-previousYields
                 previousCPU,previousWall,previousYields=total,now,yields
             end
-            control.phase(w,phase)
+            control.phase(w,phase,detail)
             if progress then progress(i,n,w,lives,phase,detail) end
         end
         -- JSON is optional: executors without file APIs retain the normal search.
@@ -220,6 +220,8 @@ function m.new(c)
                     pcall(function() writefile(cacheName,hs:JSONEncode(bestEntry)) end)
                 end
             end
+            control.update(plan,nil,false,"Verified baseline")
+            control.wins=math.max(1,control.wins)
             control.update(plan,nil,false,"Verified baseline")
             saveBest()
             while not control.play do
