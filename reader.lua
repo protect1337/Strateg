@@ -41,6 +41,42 @@ function m.new()
     local buffTimes={}
     local bossUses={}
     local net=require(common.NetworkingHandler)
+    local projectileEvents={}
+    local projectileSequence=0
+    local nu=require(common.NetworkingUtilities)
+    -- Passive observation of the client's replicated projectile descriptors.
+    -- Visual impact does not establish server damage time.
+    pcall(function() net.GetEvent("NewProjectiles"):AttachCallback(function(data)
+        pcall(function()
+            for _,raw in ipairs(data) do
+                local p=nu.DecompressProjectileInitPacket(raw)
+                if p.Name=="Grenade" and p.OriginEntityClass=="Tower" and type(p.TimeToHit)=="number" then
+                    local t=tc.GetTower(p.OriginHash)
+                    if t and t.OwnedByLocalPlayer and t.Type=="Ranger" then
+                        local e=p.TargetEntityClass=="Enemy" and p.TargetHash and ec.GetEnemy(p.TargetHash)
+                        local g=gameClass.GetCurrentGame()
+                        local speed=g and g:GetFinalSpeedMultiplier() or 1
+                        local mult=math.max(0.01,p.ProjectileSpeedMultiplier or 1)
+                        local at=os.clock()
+                        local goal=p.OverrideGoalPosition
+                        if typeof(goal)~="Vector3" and e then
+                            local ok,pos=pcall(function()
+                                return e:GetPredictedPosition(p.TimeToHit+0.385)+(e:GetPosition()-e:GetPathPosition())
+                            end)
+                            if ok then goal=pos end
+                        end
+                        projectileSequence+=1
+                        projectileEvents[#projectileEvents+1]={seq=projectileSequence,at=at,tower=tostring(t.UniqueId),
+                            target=e and tostring(e.UniqueId) or nil,targetHash=p.TargetHash,
+                            flight=p.TimeToHit,visualImpact=at+(p.TimeToHit+0.385)/math.max(0.01,speed*mult),
+                            override=typeof(p.OverrideGoalPosition)=="Vector3",
+                            goal=typeof(goal)=="Vector3" and vec(goal) or nil}
+                        if #projectileEvents>128 then table.remove(projectileEvents,1) end
+                    end
+                end
+            end
+        end)
+    end) end)
     net.GetEvent("EnemyUsedAbility"):AttachCallback(function(data)
         local e=ec.GetEnemy(data[1])
         local a=data[2]
@@ -104,7 +140,8 @@ function m.new()
             maxLives = lives.TotalLives,
             playerCount = #ps:GetPlayers(),
             enemies = {},
-            towers = {}
+            towers = {},
+            projectileEvents = table.clone(projectileEvents)
         }
 
         if type(timer) ~= "number" and type(s.timeLeft) == "number" then
