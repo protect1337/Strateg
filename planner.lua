@@ -149,21 +149,27 @@ function m.new(c)
         local cacheName="Strateg_plan_v6_"..string.gsub(s.map,"[^%w_-]","_")..".json"
         local hs=game:GetService("HttpService")
         local cacheStatus="unavailable"
+        local cacheDetail="readfile_unavailable"
         local plan
         if type(readfile)=="function" then
-            local ok,entry=pcall(function()
-                if type(isfile)=="function" and not isfile(cacheName) then return nil end
+            local ok,entry,detail=pcall(function()
+                if type(isfile)=="function" and not isfile(cacheName) then return nil,"file_missing" end
                 local raw=readfile(cacheName)
-                if #raw>2000000 then return nil end
+                if #raw>2000000 then return nil,"file_too_large" end
                 return hs:JSONDecode(raw)
             end)
             cacheStatus="miss"
-            if ok and type(entry)=="table" and entry.schema==3 and entry.mapKey==mapKey then
+            if not ok then cacheDetail="read_or_decode_error"
+            elseif type(entry)~="table" then cacheDetail=detail or "invalid_entry"
+            elseif entry.schema~=3 then cacheDetail="schema_mismatch"
+            elseif entry.mapKey~=mapKey then cacheDetail="map_key_mismatch"
+            else
                 cacheStatus="rejected"
-                -- JSON object keys may be strings. The actual replay skip
-                -- schedule is serialized as explicit wave/age records.
+                -- Preserve full verification; diagnostics never bypass it.
                 local verified,candidate=pcall(search.verifyCached,init,entry)
-                if verified and candidate then plan=candidate cacheStatus="verified_hit" end
+                if verified and candidate then
+                    plan=candidate cacheStatus="verified_hit" cacheDetail="full_replay_passed"
+                else cacheDetail=verified and "replay_rejected" or "verification_error" end
             end
         end
         if cancel and cancel() then return end
@@ -185,6 +191,8 @@ function m.new(c)
         end
         if not plan then return end
         plan.cacheStatus=cacheStatus
+        plan.cacheDetail=cacheDetail
+        plan.cacheName=cacheName
         local tailCPU=math.max(0,os.clock()-began)
         plan.preflightPerformance={mode="turbo",cpuSeconds=cpu+tailCPU,peakSliceMs=math.max(peak,tailCPU)*1000,yields=yields,targetSliceMs=50}
         if plan.ready and plan.to==#c.economy.config.Waves then rollout=plan cursor=1 end
@@ -911,7 +919,14 @@ function m.new(c)
         local planned,plannedAction=false,nil
         while cursor<=#rollout.moves do
             local goal=rollout.moves[cursor]
-            if (goal.kind=="target" or goal.kind=="sell" or rollout.policy.vectorMode) and (goal.wave>s.wave or goal.wave==s.wave and s.waveAge and s.waveAge+0.15<(goal.age or 0)) then planned=true break end
+            -- Experiment: bring funded, already planned late-wave purchases
+            -- forward by at most six game seconds (four real seconds at 1.5x).
+            -- Never advance across a wave boundary, change the purchase order,
+            -- or advance a target change or sale. follow() still checks funds.
+            local advance=s.wave>=13 and s.wave<#c.economy.config.Waves
+                and goal.wave==s.wave and (goal.kind==nil or goal.kind=="purchase")
+                and #ts>0 and 6 or 0.15
+            if (goal.kind=="target" or goal.kind=="sell" or rollout.policy.vectorMode) and (goal.wave>s.wave or goal.wave==s.wave and s.waveAge and s.waveAge+advance<(goal.age or 0)) then planned=true break end
             if final and goal.kind~="target" then goal=table.clone(goal) goal.live=true end
             local v,done,t=follow(s,goal,ts)
             if done then
@@ -919,7 +934,12 @@ function m.new(c)
                 cursor+=1
             else
                 planned=true
-                if goal.wave<=s.wave and v then plannedAction=v v.reason="verified_plan" end
+                if goal.wave<=s.wave and v then
+                    plannedAction=v v.reason="verified_plan"
+                    if goal.wave==s.wave and s.waveAge and (goal.age or 0)>s.waveAge+0.15 then
+                        v.scheduleAdvance=(goal.age or 0)-s.waveAge
+                    end
+                end
                 break
             end
         end
