@@ -1696,6 +1696,14 @@ function m.new(c,routes,los,spots,initSlice)
         return chosen
     end
 
+    -- Keep exact verification checkpoints paired with the selected plan.
+    function x.capturePrepared(plan)
+        if prepared and plan and prepared.moves==plan.moves then return prepared end
+    end
+    function x.restorePrepared(plan,checkpoint)
+        if checkpoint and checkpoint.moves==plan.moves then prepared=checkpoint return true end
+        return false
+    end
     function x.evolve(s,entry,focus,iteration)
         local idx,short
         for k,r in pairs(routes) do if not short or r.length<short then idx,short=k,r.length end end
@@ -1709,19 +1717,31 @@ function m.new(c,routes,los,spots,initSlice)
         for _,v in ipairs(entry.skips or {}) do p.skipAges[v.wave]=v.age end
         focus=math.clamp(focus or maxWave,1,maxWave)
         local variant=(iteration or 0)%4
+        local rng=Random.new(17231+(iteration or 0)*7919+focus*31)
+        -- Compact overlapping repairs so continuous search does not grow
+        -- the policy indefinitely.
+        local oldRepairs=p.repairs
+        p.repairs={}
+        for w=0,maxWave do
+            local patch=table.clone(settings(entry.policy,w))
+            patch.from=w patch.to=w patch.repairs=nil patch.skipAges=nil
+            p.repairs[#p.repairs+1]=patch
+        end
         for wi=math.max(0,focus-2),math.min(maxWave,focus+1) do
             local patch=table.clone(settings(entry.policy,wi))
             patch.from=wi patch.to=wi patch.repairs=nil patch.skipAges=nil
             patch.speedPlacement=true patch.groupPlacement=variant~=1
-            patch.speedWeight=({2,4,6,3})[variant+1]
+            patch.speedWeight=math.clamp((patch.speedWeight or 2.8)*rng:NextNumber(0.65,1.55),1.5,8)
             patch.priceExponent=({0.15,0.35,0,0.25})[variant+1]
             patch.reserve=({0,2,4,0})[variant+1]
-            patch.capitalHorizon=({25,40,55,35})[variant+1]
+            patch.capitalHorizon=math.floor(math.clamp((patch.capitalHorizon or 45)*rng:NextNumber(0.65,1.4),15,85))
+            patch.timeWeight=math.clamp((patch.timeWeight or 1)*rng:NextNumber(0.5,1.6),0.1,4)
+            patch.crowdFactor=math.clamp((patch.crowdFactor or 0.6)+rng:NextNumber(-0.2,0.2),0.1,1.5)
             patch.deadlineMode=true patch.emergencySpend=true
             patch.batchUpgrades=true patch.commitChain=variant~=3
             patch.fast=true patch.earlySkip=false patch.skipDelay=0 patch.skipResidual=1
             patch.branchPick=nil patch.branchStart=nil
-            p.repairs[#p.repairs+1]=patch
+            p.repairs[wi+1]=patch
             p.skipAges[wi]=nil
         end
         local v=simulate(state,idx,p,false,nil,nil,nil,false)
