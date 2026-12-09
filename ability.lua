@@ -47,7 +47,7 @@ local function damageOf(t,e,raw,kind,ignore)
 end
 
 -- Discrete shots from current target assignments, not just nominal DPS.
-local function ordinary(t,e,h)
+local function ordinary(t,e,h,canHit)
     local d=damageOf(t,e,t.damage or 0,t.damageType,t.ignoreResistance)
     local size=math.max(1,t.burstSize or 1)
     local left=math.clamp(size-(t.burstIndex or 1)+1,1,size)
@@ -55,20 +55,29 @@ local function ordinary(t,e,h)
     local at=math.max(0,t.nextAttack or 0)
     local interval=math.max(0.05,t.burstInterval or 0.05)
     if left<size then at=math.max(0,(t.burstReset or 0)-interval) end
-    local n=0
+    local n,landed=0,0
     while at<=h and n<96 do
-        n+=1 left-=1
+        n+=1
+        if not canHit or canHit(at) then landed+=1 end
+        left-=1
         if left==0 then left=size at+=math.max(0.05,t.reload or 1)
         else at+=interval end
     end
-    return n*d
+    return landed*d
 end
 
+local observed={}
+local lastMap,lastWave
 function m.rank(s,physics,los,routes,limit,offset,reserved,focus)
     local out,ids={},{}
     local metrics={seen=0,ready=0,manual=0,passive=0,disabled=0,noTarget=0,lowValue=0,names={},budget=false,noCurrent=0,outOfRange=0,blockedLOS=0,stealthTarget=0}
     local began=os.clock()
+    if lastMap~=s.map or lastWave~=s.wave then
+        table.clear(observed) lastMap=s.map lastWave=s.wave
+    end
+    local gameSpeed=math.max(1,s.speed or 1)
     local enemies,assignments={},{}
+    for id in pairs(observed) do if not s.enemies[id] then observed[id]=nil end end
     for id,e in pairs(s.enemies) do
         if eligible(e) then
             local r=routes[e.pathIndex]
@@ -76,6 +85,16 @@ function m.rank(s,physics,los,routes,limit,offset,reserved,focus)
             local path=physics.vec(e.pathPos or e.pos)
             local dist=r and physics.project(r,path)
             enemies[id]={e=e,p=pos,r=r,d=dist,progress=dist and dist/r.length or e.pathProgress or 0,offset=pos-path}
+            local hp=e.hp+(e.shield or 0)
+            local o=observed[id]
+            if not o then observed[id]={at=s.time,hp=hp,rate=0}
+            elseif s.time-o.at>=0.35 then
+                local dt=math.max(0.05,(s.time-o.at)*gameSpeed)
+                local delta=o.hp-hp
+                local rate=delta>=0 and delta/dt or 0
+                o.rate=(delta<0 or dt>2) and 0 or o.rate*0.35+rate*0.65
+                o.at=s.time o.hp=hp
+            end
         end
     end
     for id,t in pairs(s.towers) do
@@ -103,19 +122,33 @@ function m.rank(s,physics,los,routes,limit,offset,reserved,focus)
         if d>=v.r.length then return nil end
         return physics.at(v.r,d)+v.offset
     end
+    local remainingCache={}
     local function remaining(v,h)
         local e=v.e
+        local key=tostring(e.id)..":"..string.format("%.3f",h)
+        if remainingCache[key]~=nil then return remainingCache[key] end
         local p=position(v,h)
         if not p then return 0 end
         local hp=e.hp+(e.shield or 0)
+        local shots=0
         for _,t in ipairs(assignments[e.id] or {}) do
             local origin=physics.vec(t.pos)
-            if (p-origin).Magnitude<=t.range and los(origin,v.p) then hp-=ordinary(t,e,h) end
+            if not e.stealth or t.stealthDetection then
+                shots+=ordinary(t,e,h,function(at)
+                    local point=position(v,at)
+                    return point and (point-origin).Magnitude<=t.range and los(origin,point)
+                end)
+            end
         end
+        local o=observed[e.id]
+        local live=(o and s.time-o.at<0.7) and o.rate*h*0.75 or 0
+        hp-=math.max(shots,live)
         for _,r in ipairs(reserved or {}) do
-            if r.untilTime>s.time and r.impact<=s.time+h/math.max(1,s.speed or 1) then hp-=r.hits[e.id] or 0 end
+            if r.impact>s.time and r.untilTime>s.time and r.impact<=s.time+h/gameSpeed then hp-=r.hits[e.id] or 0 end
         end
-        return math.max(0,hp)
+        hp=math.max(0,hp)
+        remainingCache[key]=hp
+        return hp
     end
     local n=math.min(limit or 4,#ids)
     local cursor=(offset or 0)%#ids
@@ -198,7 +231,12 @@ function m.rank(s,physics,los,routes,limit,offset,reserved,focus)
                 end
                 -- Only count damage surviving both impact models and normal shots.
                 if robust<=0 then return nil end
-                return {kind="ability",id=id,name=name,target=v.e.id,score=robust+4*finishGain,flight=flight,fixedValue=fixed,trackedValue=tracked,incrementalDamage=robust,hitCount=count,finishGain=finishGain,hits=hits,reason="marginal_grenade",aimRange=spec.range,radius=radius,damage=damage,cooldown=spec.cooldown,estimated=spec.estimated,independent=spec.independent}
+                local targetHP=remaining(v,h)
+                if targetHP<=0 and robust<math.max(15,damage*0.25) then
+                    metrics.dyingTarget=(metrics.dyingTarget or 0)+1
+                    return nil
+                end
+                return {predictedImpactHP=targetHP,kind="ability",id=id,name=name,target=v.e.id,score=robust+4*finishGain,flight=flight,fixedValue=fixed,trackedValue=tracked,incrementalDamage=robust,hitCount=count,finishGain=finishGain,hits=hits,reason="marginal_grenade",aimRange=spec.range,radius=radius,damage=damage,cooldown=spec.cooldown,estimated=spec.estimated,independent=spec.independent}
             end
             local best=currentValid and evaluate(current,0) or nil
             -- A custom ability query is not the ordinary gun target. The target
@@ -235,7 +273,8 @@ function m.rank(s,physics,los,routes,limit,offset,reserved,focus)
                 end
             end
             if best then
-                local later=not best.predictedTarget and currentValid and evaluate(current,0.75) or nil
+                local laterTarget=enemies[best.target]
+                local later=laterTarget and evaluate(laterTarget,0.75) or nil
                 -- Waiting for a group is worthwhile only when it clearly beats firing now.
                 if later and best.kind=="ability" and later.score>best.score*1.35+10 then metrics.lowValue+=1
                 else out[#out+1]=best end
