@@ -177,6 +177,7 @@ function m.new(c)
         if cancel and cancel() then return end
         local learningMode=plan and "cached" or "search"
         local archive=c.learner.open(mapKey)
+        c.ability.configureCalibration(c.learner.flightBias())
         local seed,source=c.learner.seed(mapKey)
         if seed then
             local ok,baseline=pcall(search.verifyCached,init,seed)
@@ -186,7 +187,7 @@ function m.new(c)
                 cacheStatus="verified_hit" cacheDetail=source
                 if source=="champion" and archive.runs%2==1 then
                     local focus=c.learner.focus(#c.economy.config.Waves)
-                    local worked,trial=pcall(search.evolve,init,seed,focus,math.floor(archive.runs/2))
+                    local worked,trial=pcall(search.evolve,init,seed,focus,math.floor(archive.runs/8))
                     if worked and trial and trial.ready and trial.time<=baseline.time*1.03 then
                         plan=trial learningMode="evolution"
                     else
@@ -359,7 +360,8 @@ function m.new(c)
             for i=1,math.min(8,#ts) do
                 local q=ts[i]
                 local list={}
-                for t=start,math.min(terminal and 30 or 75,q.eta),1 do
+                local horizon=terminal and math.min(30,q.finishEstimate and q.finishEstimate+2 or 30) or 75
+                for t=start,math.min(horizon,q.eta),1 do
                     workSlice()
                     list[#list+1]=c.physics.at(q.r,q.d+q.speed*t)
                 end
@@ -805,6 +807,38 @@ function m.new(c)
         if #ts==0 or s.cash<minInvestment then return end
         local best
         local speed=math.max(1,s.speed or 1)
+        -- Conservative estimate using existing current target assignments.
+        -- Keep a margin because this is not a full future combat replay.
+        local guns={}
+        for _,t in pairs(s.towers) do
+            if t.owned and t.type=="Ranger" and t.target and not t.stunned and not t.attackDisabled then
+                guns[t.target]=guns[t.target] or {}
+                guns[t.target][#guns[t.target]+1]=t
+            end
+        end
+        for i=1,math.min(8,#ts) do
+            local q=ts[i]
+            local hp=q.e.hp+(q.e.shield or 0)
+            local incoming=0
+            for second=0,12 do
+                local point=c.physics.at(q.r,q.d+q.speed*second)
+                for _,t in ipairs(guns[q.id] or {}) do
+                    workSlice()
+                    if not q.e.stealth or t.stealthDetection then
+                        local origin=c.physics.vec(t.pos)
+                        if (origin-point).Magnitude<=t.range and los(origin,point) then
+                            local burst=math.max(1,t.burstSize or 1)
+                            local cycle=math.max(0.05,t.reload or 1)+(burst-1)*math.max(0.05,t.burstInterval or 0)
+                            local resistance=t.ignoreResistance and 0 or math.clamp((q.e.resist or {})[tostring(t.damageType)] or 0,0,1)
+                            local hit=(t.damage or 0)*(1-resistance)*(1-math.clamp(q.e.allReduction or 0,0,1))
+                            if q.e.maxDamage and q.e.maxDamage>=0 then hit=math.min(hit,q.e.maxDamage) end
+                            incoming+=hit*burst/cycle*0.70
+                        end
+                    end
+                end
+                if incoming>=hp then q.finishEstimate=second+1 break end
+            end
+        end
         local function consider(action,goal,gain,cost)
             if gain<=0 or cost>s.cash or not action or action.kind=="upgrade" and not valid(action,s) then return end
             -- Retain capital for another useful action rather than spending the
@@ -851,7 +885,7 @@ function m.new(c)
             for i=1,math.min(4,#ts) do
                 local q=ts[i]
                 local points={}
-                for sec=0,math.min(30,q.eta),2 do points[#points+1]=c.physics.at(q.r,q.d+q.speed*sec) end
+                for sec=0,math.min(30,q.eta,q.finishEstimate and q.finishEstimate+2 or 30),1 do points[#points+1]=c.physics.at(q.r,q.d+q.speed*sec) end
                 samples[#samples+1]={q=q,points=points}
             end
             local function add(pos)
@@ -862,7 +896,11 @@ function m.new(c)
                 local rough=0
                 for _,g in ipairs(samples) do
                     for n,point in ipairs(g.points) do
-                        if (point-pos).Magnitude<=maxRange then rough+=1/(1+(n-1)*2/6)^2 end
+                        local d=(point-pos).Magnitude
+                        if d<=maxRange then
+                            local early=1/(1+(n-1)/5)^2
+                            if los(pos,point) then rough+=early*(d<=base.range and 1 or 0.35) end
+                        end
                     end
                 end
                 if rough>0 then short[#short+1]={pos=pos,rank=rough} end
