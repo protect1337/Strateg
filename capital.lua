@@ -40,6 +40,21 @@ local function exposure(p,after)
     end
     return total,early
 end
+-- Integrated discounted exposure. Unlike total route coverage, this
+-- credits an attack window relative to the enemy's CURRENT position.
+local function speedExposure(p,after,scale)
+    after=after or 0
+    scale=math.max(1,scale or 24)
+    local sum=0
+    for _,w in ipairs(p.windows) do
+        local a=math.max(0,w.a-after)
+        local b=w.b-after
+        if b>a then
+            sum+=scale*(1/(1+a/scale)-1/(1+b/scale))
+        end
+    end
+    return sum
+end
 function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,summon2,slice)
     local x={}
     local count=#c.economy.config.Waves
@@ -160,6 +175,9 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
     pick(function(s) return s.a.length end,36)
     pick(function(s) return s.b.length end,36)
     pick(function(s) return s.a.length/(1+s.a.first/35) end,24)
+    -- Keep entrance-facing sites even if their full-route coverage is low.
+    pick(function(s) return speedExposure(s.a,0,24) end,36)
+    pick(function(s) return speedExposure(s.b,0,24) end,24)
     for sector=1,8 do
         pick(function(s) return (s.b.sectors[sector] or 0)+(s.a.sectors[sector] or 0) end,12)
         if slice then slice() end
@@ -176,7 +194,8 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
         local grenade=g and profile(pos,g.range,idx,currentSlice,g.independent==true) or nil
         local d,e=0,0
         if grenade then d,e=exposure(grenade) end
-        local v={gun=gun,grenade=grenade,length=a,early=b,gLength=d,gEarly=e}
+        local v={gun=gun,grenade=grenade,length=a,early=b,gLength=d,gEarly=e,
+            fast=speedExposure(gun,0,24),gFast=grenade and speedExposure(grenade,0,24) or 0}
         list[k]=v
         return v
     end
@@ -221,6 +240,10 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
         end
         local w=c.forecast.wave(wi)
         local terminal=wi==count and w and age>=w.last+1
+        local speedMode=opt.speedPlacement==true
+        -- Once final enemies appear, value time to damage instead of only
+        -- exposure before the exit, even before the last scheduled spawn.
+        local speedFinal=speedMode and wi==count and total>0
         if terminal and total<=0 then return end
         for i=1,n do
             local weight=0
@@ -249,6 +272,14 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
             progress[i]=(progress[i] or 0)/math.max(1,current[i] or 0)
         end
         local function lengths(v,i)
+            if speedFinal then
+                local scale=math.max(1,(types[i].speed or 1)*8)
+                local a=exposure(v.gun,progress[i])
+                local b=speedExposure(v.gun,progress[i],scale)
+                local d=v.grenade and exposure(v.grenade,progress[i]) or 0
+                local e=v.grenade and speedExposure(v.grenade,progress[i],scale) or 0
+                return a,b,d,e
+            end
             if not terminal then return v.length,v.early,v.gLength,v.gEarly end
             local a,b=exposure(v.gun,progress[i])
             local d,e=0,0
@@ -261,7 +292,11 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
             local v=shape(t.pos,t.st,pause)
             for i=1,n do
                 if weights[i]>0 then
-                    local a,_,d=lengths(v,i)
+                    local a,b,d,e=lengths(v,i)
+                    if speedMode then
+                        a=0.25*a+0.75*(speedFinal and b or v.fast)
+                        d=0.25*d+0.75*(speedFinal and e or v.gFast)
+                    end
                     portfolio[i]+=a*rate[k][i]+d*abilityRate[k][i]
                 end
             end
@@ -285,14 +320,23 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
             weightedGun[k]=a weightedAbility[k]=b
         end
         local early=terminal and 0 or opt.timeWeight or 0.6
+        local earlyWeight=math.max(1.5,opt.speedWeight or 2.8)
         local function value(pos,st)
             local k=key(st)
             local v=shape(pos,st,pause)
-            if not terminal then return (v.length+early*v.early)*weightedGun[k]+(v.gLength+early*v.gEarly)*weightedAbility[k] end
+            if speedMode and not speedFinal then
+                return (0.25*v.length+earlyWeight*v.fast)*weightedGun[k]
+                    +(0.25*v.gLength+earlyWeight*v.gFast)*weightedAbility[k]
+            end
+            if not terminal and not speedFinal then return (v.length+early*v.early)*weightedGun[k]+(v.gLength+early*v.gEarly)*weightedAbility[k] end
             local sum=0
             for _,i in ipairs(active) do
                 local a,b,d,e=lengths(v,i)
-                sum+=weights[i]*((a+early*b)*rate[k][i]+(d+early*e)*abilityRate[k][i])
+                if speedFinal then
+                    sum+=weights[i]*((0.15*a+earlyWeight*b)*rate[k][i]+(0.15*d+earlyWeight*e)*abilityRate[k][i])
+                else
+                    sum+=weights[i]*((a+early*b)*rate[k][i]+(d+early*e)*abilityRate[k][i])
+                end
             end
             return sum
         end
@@ -311,7 +355,7 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
                 end
             end
         end
-        local function remaining(pos,st,q,delay)
+        local function remaining(pos,st,q,delay,fast)
             local k=key(st)
             local geom=shape(pos,st,pause)
             local speed=math.max(0.1,q.e.speed or 1)
@@ -319,6 +363,13 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
             local from=q.dist+speed*(delay or 0)
             local a=exposure(geom.gun,from)
             local b=geom.grenade and exposure(geom.grenade,from) or 0
+            if fast then
+                local scale=speed*8
+                a=0.15*a+earlyWeight*speedExposure(geom.gun,from,scale)
+                b=0.15*b+earlyWeight*(geom.grenade and speedExposure(geom.grenade,from,scale) or 0)
+                local discount=1/(1+(delay or 0)/8)^2
+                a*=discount b*=discount
+            end
             local templateSpeed=math.max(0.1,types[q.i].speed or 1)
             return (a*rate[k][q.i]+b*abilityRate[k][q.i])*templateSpeed/speed
         end
@@ -342,10 +393,10 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
         local function marginal(pos,old,goal,delay)
             local result=0
             for _,q in ipairs(urgent) do
-                local before=old and remaining(pos,old,q,0) or 0
-                local after=old and math.min(before,remaining(pos,old,q,delay)) or 0
-                local improvement=remaining(pos,goal,q,delay)-after
-                result+=math.min(q.deficit,improvement)*q.weight
+                local before=old and remaining(pos,old,q,0,speedMode) or 0
+                local after=old and math.min(before,remaining(pos,old,q,delay,speedMode)) or 0
+                local improvement=remaining(pos,goal,q,delay,speedMode)-after
+                result+=math.min(speedMode and q.hp or q.deficit,improvement)*q.weight
             end
             return result
         end
@@ -366,7 +417,7 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
         local horizon=opt.capitalHorizon or 30
         local projected=math.max(0,z.cashRate or 0)*horizon
         local budget=z.cash+(wi<count and math.min((opt.reserve or 0)*math.max(250,z.cash*0.4),projected) or 0)
-        local exponent=terminal and 0 or opt.priceExponent or 0.5
+        local exponent=(terminal or speedFinal) and 0 or opt.priceExponent or 0.5
         local shortlist={}
         local function offer(item)
             local n=#shortlist
@@ -409,7 +460,7 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
         for _,t in ipairs(z.towers) do pause() scan(t,t.pos) end
         if #z.towers<cap and z.cash>=base.cost then
             local candidates=selected
-            if terminal then
+            if terminal or speedFinal then
                 candidates={}
                 for _,item in ipairs(sites) do candidates[#candidates+1]=item.pos end
             end
@@ -444,7 +495,7 @@ function m.new(c,route,idx,profile,sites,goals,base,spacing,grenadeSpec,summon1,
                 -- Top affordable final-site solutions must be evaluated using
                 -- actual remaining route, not only the global-value shortlist.
                 local urgentSites=selected
-                if terminal then
+                if terminal or speedFinal then
                     urgentSites={}
                     for _,site in ipairs(sites) do urgentSites[#urgentSites+1]=site.pos end
                 end
