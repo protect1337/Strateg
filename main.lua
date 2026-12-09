@@ -1,6 +1,6 @@
 local rs = game:GetService("RunService")
 local rep = game:GetService("ReplicatedStorage")
-local base = "https://raw.githubusercontent.com/protect1337/Strateg/eea8789e2a0dd168e2114d9daffaf08c3c5c581b/"
+local base = "https://raw.githubusercontent.com/protect1337/Strateg/cfde7b2eea964f6d5a2598084e38f09d0218b1fe/"
 
 local function load(name)
     local src = game:HttpGet(base .. name .. ".lua")
@@ -32,7 +32,7 @@ local ok, err = xpcall(function()
     ctx.forecast = load("forecast").new(ctx)
     ctx.strategy = load("strategy")
     assert(ctx.strategy.version=="adaptive-v41","strategy version mismatch: "..tostring(ctx.strategy.version))
-    print("[Strateg] adaptive-v41 | wave beam | verified winner refinement | deadline rescue")
+    print("[Strateg] Easy speed v6 | wave beam | verified winner refinement | deadline rescue")
     ctx.tactics = load("tactics").new(ctx)
     log.record("forecast", {event = "catalog", waves = ctx.forecast.catalog()})
     local executor = load("executor").new(common, reader, ctx, log)
@@ -114,7 +114,7 @@ local ok, err = xpcall(function()
         end
     end
 
-    log.record("decisions", {stage = "startup", mode = "auto", difficulty = "Easy", players = 1, moduleRevision = base, optimization = "verified-cache-v3"})
+    log.record("decisions", {stage = "startup", mode = "auto", difficulty = "Easy", players = 1, moduleRevision = base, optimization = "easy-speed-v6"})
     connection = rs.Heartbeat:Connect(function(dt)
         elapsed += dt
         frames+=1 frameTime+=dt frameMax=math.max(frameMax,dt)
