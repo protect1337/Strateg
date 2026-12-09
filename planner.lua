@@ -113,7 +113,9 @@ function m.new(c)
         -- Turbo is deliberately confined to preflight. Yield periodically
         -- for networking, cancellation and rendering, not to target high FPS.
         local began=os.clock()
-        local budget=0.050
+        local budget=0.025
+        local control=c.control
+        control.begin()
         local cpu,peak,yields=0,0,0
         local function slice()
             local spent=os.clock()-began
@@ -144,6 +146,7 @@ function m.new(c)
                 detail.attemptYields=yields-previousYields
                 previousCPU,previousWall,previousYields=total,now,yields
             end
+            control.phase(w,phase)
             if progress then progress(i,n,w,lives,phase,detail) end
         end
         -- JSON is optional: executors without file APIs retain the normal search.
@@ -179,24 +182,15 @@ function m.new(c)
         local archive=c.learner.open(mapKey)
         c.ability.configureCalibration(c.learner.flightBias())
         local seed,source=c.learner.seed(mapKey)
+        local kept=plan and search.capturePrepared(plan)
         if seed then
             local ok,baseline=pcall(search.verifyCached,init,seed)
-            if ok and baseline then
+            if ok and baseline and baseline.ready and (not plan or baseline.time<plan.time) then
                 plan=baseline
+                kept=search.capturePrepared(plan)
                 learningMode=source
                 cacheStatus="verified_hit" cacheDetail=source
-                if source=="champion" and archive.runs%2==1 then
-                    local focus=c.learner.focus(#c.economy.config.Waves)
-                    local worked,trial=pcall(search.evolve,init,seed,focus,math.floor(archive.runs/8))
-                    if worked and trial and trial.ready and trial.time<=baseline.time*1.03 then
-                        plan=trial learningMode="evolution"
-                    else
-                        local restored,champ=pcall(search.verifyCached,init,seed)
-                        plan=restored and champ or nil
-                        learningMode="champion"
-                    end
-                end
-            end
+            elseif plan and kept then search.restorePrepared(plan,kept) end
         end
         if cancel and cancel() then return end
         if not plan then
@@ -217,6 +211,60 @@ function m.new(c)
             end
         end
         if not plan then return end
+        if plan.ready and plan.to==#c.economy.config.Waves and plan.routeLives>=init.lives-0.01 then
+            kept=search.capturePrepared(plan) or kept
+            local iteration=math.max(0,(archive.searchTrials or 0))
+            local bestEntry=c.learner.entry(plan,mapKey)
+            local function saveBest()
+                if type(writefile)=="function" then
+                    pcall(function() writefile(cacheName,hs:JSONEncode(bestEntry)) end)
+                end
+            end
+            control.update(plan,nil,false,"Verified baseline")
+            saveBest()
+            while not control.play do
+                if cancel and cancel() then return end
+                if not control.canSearch() then
+                    control.update(plan,nil,false,"Time limit reached. Extend or play best.")
+                    task.wait(0.15)
+                else
+                    iteration+=1
+                    local ranked={}
+                    for _,h in ipairs(plan.history or {}) do
+                        if h.wave>0 then ranked[#ranked+1]={wave=h.wave,time=h.time} end
+                    end
+                    table.sort(ranked,function(a,b) return a.time>b.time end)
+                    local focus=iteration%4==0 and (1+(iteration*7)%#c.economy.config.Waves)
+                        or ranked[1+math.floor(iteration/4)%math.max(1,math.min(8,#ranked))]
+                    if type(focus)=="table" then focus=focus.wave end
+                    focus=focus or #c.economy.config.Waves
+                    local ok,trial=pcall(search.evolve,init,bestEntry,focus,iteration)
+                    local accepted=ok and trial and trial.ready and trial.to==#c.economy.config.Waves and
+                        trial.routeLives>=init.lives-0.01 and trial.time<plan.time-0.001
+                    if accepted then
+                        plan=trial kept=search.capturePrepared(plan)
+                        bestEntry=c.learner.entry(plan,mapKey)
+                        learningMode="interactive_search"
+                        saveBest()
+                    elseif kept then search.restorePrepared(plan,kept) end
+                    control.update(plan,ok and trial or {ready=false},accepted,
+                        accepted and "New best verified!" or "Searching alternative strategies...")
+                    archive.searchTrials=iteration
+                    task.wait()
+                end
+            end
+            if cancel and cancel() then return end
+            -- Do not start with a rejected trial's checkpoints.
+            if not search.restorePrepared(plan,kept) then
+                local ok,verified=pcall(search.verifyCached,init,bestEntry)
+                if not ok or not verified then return end
+                plan=verified
+            end
+            saveBest()
+            plan.interactiveTrials=control.trials
+            plan.interactiveImprovements=control.improvements
+            control.update(plan,nil,false,"Selected best")
+        end
         if plan.ready and (plan.routeLives or 0)<init.lives-0.01 then
             plan.ready=false plan.reason="search_budget_exhausted"
             plan.speedConstraint="no_leak_plan_not_found"
