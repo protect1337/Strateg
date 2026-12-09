@@ -35,6 +35,9 @@ function m.new(common, reader, ctx, log)
     local votedWave
     local confirmedSkipWave
     local blocked = {}
+    -- Retry only the failed multi-level transition as a single-level request.
+    -- The authoritative current level and server price are still checked.
+    local singleUpgrade = {}
     local x = {}
 
     net.GetEvent("SkipWaveVoteStateUpdate"):AttachCallback(function(data)
@@ -153,6 +156,9 @@ function m.new(common, reader, ctx, log)
                 -- Record what the client actually saw; a timeout alone does
                 -- not prove a server rejection or a failed purchase.
                 if a.kind=="upgrade" then
+                    if (pending.levels or 1)>1 and pending.upgradeKey then
+                        singleUpgrade[pending.upgradeKey]=true
+                    end
                     log.record("debug",{event="upgrade_confirmation",status="timeout",id=a.id,path=a.path,
                         levelBefore=pending.level,expectedLevel=pending.level+(pending.levels or 1),
                         observedLevel=t and (a.path==1 and t.path1 or t.path2),cashBefore=pending.cashBefore,
@@ -230,8 +236,17 @@ function m.new(common, reader, ctx, log)
                 end
                 if p.level >= l:GetMaxPossibleLevel(a.path) then return false, "path_locked" end
                 local levels = math.clamp(requested-p.level, 1, l:GetMaxPossibleLevel(a.path)-p.level)
+                p.upgradeKey=tostring(a.path)..":"..tostring(p.level)..":"..tostring(levels)
+                if levels>1 and singleUpgrade[p.upgradeKey] then levels=1 end
                 local cost = l:GetLevelUpgradeCost(a.path, levels, t.BuffHandler:GetDiscount(), gameClass.GetTowerCostMultiplier(t.Type), t:GetDynamicPriceScalingData())
+                if not stats:HasCash(cost) and levels>1 then
+                    levels=1
+                    cost=l:GetLevelUpgradeCost(a.path, levels, t.BuffHandler:GetDiscount(), gameClass.GetTowerCostMultiplier(t.Type), t:GetDynamicPriceScalingData())
+                end
                 if not stats:HasCash(cost) then return false, "cash" end
+                a=table.clone(a)
+                a.levels=levels a.price=cost
+                p.action=a
                 p.levels=levels
                 upgrade:FireServer(t.Hash, a.path, levels)
                 return true
