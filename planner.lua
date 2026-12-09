@@ -27,7 +27,9 @@ function m.new(c)
             -- A normal 60 FPS frame is ~16.7ms. The old 6-12ms thresholds
             -- throttled even healthy clients to sub-millisecond slices.
             if j.kind=="skip" then
-                j.budget=frame>0.030 and 0.001 or frame>0.022 and 0.002 or frame>0.012 and 0.0045 or 0.007
+                -- Give the time-critical vote verification more CPU on a
+                -- responsive client; retain throttling on slow frames.
+                j.budget=frame>0.030 and 0.001 or frame>0.022 and 0.003 or frame>0.012 and 0.006 or 0.010
             elseif j.kind=="final_invest" then
                 j.budget=frame>0.030 and 0.0006 or frame>0.022 and 0.0012 or frame>0.012 and 0.002 or 0.004
             else
@@ -901,7 +903,14 @@ function m.new(c)
             queued=nil
             skipContinuation=nil
         elseif skipContinuation and (s.wave>skipContinuation.wave or s.time-skipContinuation.at>5) then skipContinuation=nil end
-        if job and not sameDefense(job.s,s,job.kind=="emergency") and (job.kind~="final_invest" or job.s.wave~=s.wave or job.s.map~=s.map or s.lives<job.s.lives) then job.cancelled=true end
+        if job and not sameDefense(job.s,s,job.kind=="emergency") and (job.kind~="final_invest" or job.s.wave~=s.wave or job.s.map~=s.map or s.lives<job.s.lives) then
+            if job.kind=="skip" and not job.cancelled then
+                -- Retry promptly after a changed defense; do not reuse an
+                -- invalid continuation or waive the safety checks.
+                lastSkip=math.min(lastSkip,s.time-0.8)
+            end
+            job.cancelled=true
+        end
         local ts=threat(s)
         local w=c.forecast.wave(s.wave)
         local terminal=s.wave==#c.economy.config.Waves
