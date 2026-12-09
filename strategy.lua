@@ -1715,7 +1715,7 @@ function m.new(c,routes,los,spots,initSlice)
         local improvedAt=0
         local bestRank=-math.huge
         local function policyKey(p)
-            local fields={"allocator","vectorMode","throughputMode","crowdFactor","branchPick","branchStart","urgentRisk","batchUpgrades","deadlineMode","contention","siteBias","speedPlacement","speedWeight","emergencySpend","reserve","liveWeight","investInterval","skipResidual","hpExponent","saturation","saturationPower","vectorQuery","capitalMode","capitalHorizon","lookAhead","priceExponent","timeWeight","portfolioWait","risk","siteBreadth","fast","earlySkip","skipDelay","querySearch","commitChain","focusType","focusWeight"}
+            local fields={"allocator","vectorMode","throughputMode","crowdFactor","branchPick","branchStart","urgentRisk","batchUpgrades","deadlineMode","contention","siteBias","speedPlacement","speedWeight","groupPlacement","emergencySpend","reserve","liveWeight","investInterval","skipResidual","hpExponent","saturation","saturationPower","vectorQuery","capitalMode","capitalHorizon","lookAhead","priceExponent","timeWeight","portfolioWait","risk","siteBreadth","fast","earlySkip","skipDelay","querySearch","commitChain","focusType","focusWeight"}
             local key={tostring(p.cancelEarly),tostring(p.grenades),tostring(p.grenadeScale)}
             for w=0,maxWave do
                 local v=settings(p,w)
@@ -1890,6 +1890,8 @@ function m.new(c,routes,los,spots,initSlice)
             patch.vectorMode=true
             patch.throughputMode=k~=4
             patch.speedPlacement=k~=4
+            -- Keep non-group branches as an independent control.
+            patch.groupPlacement=k==1 or k==3 or k==5
             patch.speedWeight=({2.8,1.8,4.0,0,3.5,2.2})[(k-1)%6+1]
             patch.crowdFactor=({0.4,0.8,1,0.6,0.65,0.9})[(k-1)%6+1]
             patch.hpExponent=({0.0,0.25,0.5,0.35,0.2,0.6})[(k-1)%6+1]
@@ -2192,7 +2194,7 @@ function m.new(c,routes,los,spots,initSlice)
                     patch.vectorMode=true patch.batchUpgrades=true
                     patch.throughputMode=true patch.commitChain=true
                     patch.reserve=0 patch.capitalHorizon=({20,25,30,40})[math.floor((k+1)/2)]
-                    patch.speedPlacement=true patch.speedWeight=({4,6,2.5,3.5})[math.floor((k+1)/2)]
+                    patch.speedPlacement=true patch.groupPlacement=true patch.speedWeight=({4,6,2.5,3.5})[math.floor((k+1)/2)]
                     patch.fast=true patch.earlySkip=false patch.skipDelay=0 patch.skipResidual=1
                     patch.lookAhead=2 patch.deadlineMode=true patch.emergencySpend=true
                     patch.timeWeight=math.max(1.0,patch.timeWeight or 0)
@@ -2265,7 +2267,7 @@ function m.new(c,routes,los,spots,initSlice)
         -- Reuse the checkpoints from the exact successful route replays.
         -- Do not simulate the same winning moves a third time.
         prepared=bestPrepared
-        plan.model="v7_time_to_damage"
+        plan.model="v8_joint_investment_screen"
         plan.beamRuns=beamRuns plan.beamReached=beamReached plan.beamReused=beamReused
         plan.searchMode=s.firstVerified and "first_verified" or "optimize"
         plan.reusedVerifiedCheckpoints=prepared~=nil
