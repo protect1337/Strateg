@@ -150,6 +150,21 @@ function m.new(log)
             champion=archive.champion and archive.champion.seconds,calibration=calibration(),saved=saved,file=file})
         active=nil
     end
+    -- Prioritize positive residuals for exploration, not for modifying the
+    -- reported simulation time. Historical errors are not physical constants.
+    function x.wavePriority(wave)
+        local sum,n=0,0
+        for _,r in ipairs(archive and archive.history or {}) do
+            local key=tostring(wave)
+            local a=r.waves and r.waves[key]
+            local e=r.expected and r.expected[key]
+            if r.outcome=="win" and type(a)=="number" and type(e)=="number" then
+                sum+=math.max(0,a-e)
+                n+=1
+            end
+        end
+        return n>0 and math.min(20,sum/n)*2 or 0
+    end
     function x.focus(count)
         local champion=archive.champion
         local list={}
