@@ -1,6 +1,6 @@
 local rs = game:GetService("RunService")
 local rep = game:GetService("ReplicatedStorage")
-local base = "https://raw.githubusercontent.com/protect1337/Strateg/1dad08548118737e500e9d5c62bdaaa91985e346/"
+local base = "https://raw.githubusercontent.com/protect1337/Strateg/d3e52c4a287fd83872f04c91cee55c4b12580b10/"
 
 local function load(name)
     local src = game:HttpGet(base .. name .. ".lua")
@@ -33,7 +33,7 @@ local ok, err = xpcall(function()
     ctx.forecast = load("forecast").new(ctx)
     ctx.strategy = load("strategy")
     assert(ctx.strategy.version=="adaptive-v41","strategy version mismatch: "..tostring(ctx.strategy.version))
-    print("[Strateg] Easy speed v9.1 | wave beam | verified winner refinement | deadline rescue")
+    print("[Strateg] Easy speed v9.2 | wave beam | verified winner refinement | deadline rescue")
     ctx.tactics = load("tactics").new(ctx)
     log.record("forecast", {event = "catalog", waves = ctx.forecast.catalog()})
     local executor = load("executor").new(common, reader, ctx, log)
@@ -153,7 +153,7 @@ local ok, err = xpcall(function()
         end
     end
 
-    log.record("decisions", {stage = "startup", mode = "auto", difficulty = "Easy", players = 1, moduleRevision = base, optimization = "easy-speed-v9.1"})
+    log.record("decisions", {stage = "startup", mode = "auto", difficulty = "Easy", players = 1, moduleRevision = base, optimization = "easy-speed-v9.2"})
     connection = rs.Heartbeat:Connect(function(dt)
         elapsed += dt
         frames+=1 frameTime+=dt frameMax=math.max(frameMax,dt)
@@ -368,7 +368,24 @@ local ok, err = xpcall(function()
                     local skipSent=purchaseReady and plan.skip.allowed and executor.run({kind="skip",wave=snap.wave,threat=plan.skip.threat,lives=plan.skip.lives},now)
                     if skipSent then purchaseReady=false end
                     for i=#reservedGrenades,1,-1 do
-                        if reservedGrenades[i].untilTime<=now.time then table.remove(reservedGrenades,i) end
+                        local r=reservedGrenades[i]
+                        if r.untilTime<=now.time then table.remove(reservedGrenades,i)
+                        elseif not r.packet then
+                            -- A replicated different target invalidates our
+                            -- guessed splash reservation; do not keep treating
+                            -- unrelated enemies as guaranteed future damage.
+                            for _,p in ipairs(now.projectileEvents or {}) do
+                                if p.tower==r.tower and math.abs(p.at-r.castAt)<=1.2 then
+                                    r.packet=p.seq
+                                    if p.target and p.target~=r.target then
+                                        r.hits={}
+                                        log.record("debug",{event="grenade_reservation_invalidated",seq=p.seq,tower=r.tower,
+                                            predicted=r.target,replicated=p.target,wave=now.wave})
+                                    end
+                                    break
+                                end
+                            end
+                        end
                     end
                     if abilityFocus and (now.time>=abilityFocus.deadline or not now.towers[abilityFocus.id]) then
                         restoreQuery=abilityFocus
@@ -409,7 +426,7 @@ local ok, err = xpcall(function()
                                         if executor.run(a,now) then
                                             ctx.learner.cast(a,now)
                                             local impact=now.time+a.flight/math.max(1,now.speed or 1)
-                                            reservedGrenades[#reservedGrenades+1]={impact=impact,untilTime=impact+0.3,hits=a.hits}
+                                            reservedGrenades[#reservedGrenades+1]={impact=impact,untilTime=impact+0.3,hits=a.hits,tower=a.id,target=a.target,castAt=now.time}
                                             abilityNext=now.time+0.15
                                             preferPurchase=true
                                             if abilityFocus and abilityFocus.id==a.id then
