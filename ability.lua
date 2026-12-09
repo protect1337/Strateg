@@ -127,6 +127,120 @@ function m.rank(s,physics,los,routes,limit,offset,reserved,focus)
         if d>=v.r.length then return nil end
         return physics.at(v.r,d)+v.offset
     end
+    -- Bounded short-horizon joint gun forecast. Unlike a sum of the
+    -- current target assignments, it can redirect later shots after a kill.
+    -- The server's future target changes remain uncertain; this is a model.
+    local jointAttempted=false
+    local joint
+    local function jointForecast()
+        if jointAttempted then return joint end
+        jointAttempted=true
+        local deadline=os.clock()+0.0025
+        local horizon=3.5
+        local events={}
+        local targets={}
+        local state={}
+        local histories={}
+        for id,v in pairs(enemies) do
+            state[id]=v.e.hp+(v.e.shield or 0)
+            histories[id]={}
+            targets[#targets+1]=v
+        end
+        if #targets>64 then metrics.jointFallback="enemy_count" return end
+        table.sort(targets,function(a,b) return tostring(a.e.id)<tostring(b.e.id) end)
+        local function event(at,t,order)
+            events[#events+1]={at=at,t=t,order=order}
+        end
+        for id,t in pairs(s.towers) do
+            if t.owned and t.type=="Ranger" and not t.stunned and not t.attackDisabled then
+                local size=math.max(1,t.burstSize or 1)
+                local left=math.clamp(size-(t.burstIndex or 1)+1,1,size)
+                if (t.burstReset or 0)<=0 then left=size end
+                local interval=math.max(0.05,t.burstInterval or 0.05)
+                local at=math.max(0,t.nextAttack or 0)
+                if left<size then at=math.max(0,(t.burstReset or 0)-interval) end
+                if not t.target then at=math.max(at,0.15) end
+                local n=0
+                while at<=horizon and n<96 do
+                    event(at,t,tostring(id))
+                    n+=1 left-=1
+                    if left==0 then left=size at+=math.max(0.05,t.reload or 1)
+                    else at+=interval end
+                end
+            end
+            if #events>1600 or os.clock()>deadline then metrics.jointFallback="event_budget" return end
+        end
+        for i,r in ipairs(reserved or {}) do
+            local at=(r.impact-s.time)*gameSpeed
+            if at>0 and at<=horizon and r.untilTime>s.time then
+                events[#events+1]={at=at,hits=r.hits,order="0:"..i}
+            end
+        end
+        table.sort(events,function(a,b)
+            if a.at~=b.at then return a.at<b.at end
+            return a.order<b.order
+        end)
+        local assigned={}
+        local projected={}
+        local origins={}
+        local function point(v,at)
+            local bucket=math.floor(at*20+0.5)
+            local key=v.e.id
+            local cache=projected[key]
+            if not cache then cache={} projected[key]=cache end
+            if cache[bucket]==nil then cache[bucket]=position(v,bucket/20) or false end
+            return cache[bucket]
+        end
+        local function hit(id,amount,at)
+            if not state[id] or state[id]<=0 or amount<=0 then return end
+            state[id]=math.max(0,state[id]-amount)
+            local h=histories[id]
+            h[#h+1]={at=at,hp=state[id]}
+        end
+        local function canHit(t,v,at,origin)
+            if not v or (state[v.e.id] or 0)<=0 or (v.e.stealth and not t.stealthDetection) then return false end
+            local p=point(v,at)
+            return p and (p-origin).Magnitude<=t.range and los(origin,p)
+        end
+        local function priority(t,v,at)
+            local q=t.query or 0
+            if q==2 then return state[v.e.id] end
+            if q==3 then return -state[v.e.id] end
+            local progress=v.progress
+            if v.r then progress=(v.d+(v.e.speed or 0)*at*(v.e.reverse and -1 or 1))/math.max(1,v.r.length) end
+            return q==1 and -progress or progress
+        end
+        for i,event in ipairs(events) do
+            if i%12==0 and os.clock()>deadline then metrics.jointFallback="cpu_budget" return end
+            if event.hits then
+                for id,d in pairs(event.hits) do hit(id,d,event.at) end
+            else
+                local t=event.t
+                local tid=event.order
+                local origin=origins[tid]
+                if not origin then origin=physics.vec(t.pos) origins[tid]=origin end
+                local v=enemies[assigned[tid] or t.target or ""]
+                if not canHit(t,v,event.at,origin) then
+                    v=nil
+                    local rank=-math.huge
+                    for _,q in ipairs(targets) do
+                        if canHit(t,q,event.at,origin) then
+                            local score=priority(t,q,event.at)
+                            if score>rank then rank=score v=q end
+                        end
+                    end
+                    if v then
+                        if assigned[tid] or t.target then metrics.jointRetargets=(metrics.jointRetargets or 0)+1 end
+                        assigned[tid]=v.e.id
+                    end
+                end
+                if v then hit(v.e.id,damageOf(t,v.e,t.damage or 0,t.damageType,t.ignoreResistance),event.at) end
+            end
+        end
+        joint=histories
+        metrics.jointEvents=#events
+        return joint
+    end
     local remainingCache={}
     local function remaining(v,h)
         local e=v.e
@@ -135,6 +249,22 @@ function m.rank(s,physics,los,routes,limit,offset,reserved,focus)
         local p=position(v,h)
         if not p then return 0 end
         local hp=e.hp+(e.shield or 0)
+        if h<=3.5 then
+            local forecast=jointForecast()
+            if forecast then
+                local history=forecast[e.id] or {}
+                -- The forecast includes both planned grenades and gun shots.
+                -- Do not subtract either a second time.
+                local lo,hi=1,#history
+                while lo<=hi do
+                    local mid=math.floor((lo+hi)/2)
+                    if history[mid].at<=h then lo=mid+1 else hi=mid-1 end
+                end
+                if hi>0 then hp=history[hi].hp end
+                remainingCache[key]=hp
+                return hp
+            end
+        end
         local shots=0
         for _,t in ipairs(assignments[e.id] or {}) do
             local origin=physics.vec(t.pos)
@@ -159,7 +289,7 @@ function m.rank(s,physics,los,routes,limit,offset,reserved,focus)
     local cursor=(offset or 0)%#ids
     local visited={}
     for step=1,n do
-        if step>1 and os.clock()-began>0.0015 then metrics.budget=true break end
+        if step>1 and os.clock()-began>0.004 then metrics.budget=true break end
         local id
         if step==1 and focus and s.towers[focus] then id=focus
         else
