@@ -27,7 +27,7 @@ function m.new()
         l.Font=Enum.Font.Gotham l.TextSize=size or 14 l.TextXAlignment=Enum.TextXAlignment.Left
         l.Text=txt l.Parent=frame return l
     end
-    label(7,25,"Strateg AI v10  |  Simulation",17)
+    label(7,25,"Strateg AI v10.1  |  Simulation",17)
     label(40,18,"Search seconds (0 = unlimited)",13)
     local input=Instance.new("TextBox")
     input.Position=UDim2.fromOffset(12,63) input.Size=UDim2.fromOffset(94,32)
@@ -106,6 +106,8 @@ function m.new()
             if s.outcome and x.best then
                 local d=t-x.best/1.5
                 delta.Text="Final actual - sim: "..(d>=0 and "+" or "-")..fmt(math.abs(d))
+            elseif not x.realWave then
+                x.realWave=s.wave
             elseif s.wave~=x.realWave then
                 local completed=x.realWave
                 x.realWave=s.wave
