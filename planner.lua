@@ -148,7 +148,7 @@ function m.new(c)
         end
         -- JSON is optional: executors without file APIs retain the normal search.
         -- Use a map-specific cache and verify the complete replay before use.
-        local cacheName="Strateg_plan_v7_"..string.gsub(s.map,"[^%w_-]","_")..".json"
+        local cacheName="Strateg_plan_v8_"..string.gsub(s.map,"[^%w_-]","_")..".json"
         local hs=game:GetService("HttpService")
         local cacheStatus="unavailable"
         local cacheDetail="readfile_unavailable"
@@ -276,10 +276,10 @@ function m.new(c)
         end
         for i=1,math.min(2,#ts) do
             local q=ts[i]
-            for _,seconds in ipairs({0,3,7,13,22}) do
+            for _,seconds in ipairs({0,1.5,3,5,7,10,13,18,22}) do
                 local d=math.min(q.r.length-0.1,q.d+q.speed*seconds)
                 local center=c.physics.at(q.r,d)
-                for _,radius in ipairs({2.5,5.5,8.5}) do
+                for _,radius in ipairs({2.5,4,5.5,7,8.5}) do
                     for k=0,5 do
                         local a=k*math.pi/3
                         local px=math.round((center.X+radius*math.cos(a))*2)/2
@@ -292,7 +292,7 @@ function m.new(c)
         end
         local anchors=0
         for _,t in pairs(s.towers) do
-            if t.owned and t.type=="Ranger" and anchors<6 then
+            if t.owned and t.type=="Ranger" and anchors<10 then
                 local pos=c.physics.vec(t.pos)
                 local useful=false
                 for i=1,math.min(2,#ts) do
@@ -300,10 +300,11 @@ function m.new(c)
                 end
                 if useful then
                     anchors+=1
-                    for k=0,5 do
-                        local a=k*math.pi/3
-                        local px=pos.X+3.1*math.cos(a)
-                        local pz=pos.Z+3.1*math.sin(a)
+                    local spacing=(c.ranger.config.Radius or 1.5)*2+0.025
+                    for k=0,11 do
+                        local a=k*math.pi/6
+                        local px=pos.X+spacing*math.cos(a)
+                        local pz=pos.Z+spacing*math.sin(a)
                         local y=c.placementHandler.GetGroundHeightAtXZ(px,pz,pos.Y)
                         if type(y)=="number" then add(Vector3.new(px,y,pz)) end
                     end
@@ -868,6 +869,7 @@ function m.new(c)
             assess(short)
             if tested<4 or not best then
                 short={}
+                table.clear(seen)
                 for _,pos in ipairs(near(s,ts)) do add(pos) end
                 table.sort(short,function(a,b) return a.rank>b.rank end)
                 assess(short)
