@@ -1696,6 +1696,46 @@ function m.new(c,routes,los,spots,initSlice)
         return chosen
     end
 
+    function x.evolve(s,entry,focus,iteration)
+        local idx,short
+        for k,r in pairs(routes) do if not short or r.length<short then idx,short=k,r.length end end
+        if not idx then return nil end
+        local began=os.clock()
+        local state=table.clone(s)
+        state.cancel=function() return (s.cancel and s.cancel()) or os.clock()-began>=10 end
+        local p=table.clone(entry.policy)
+        p.repairs=table.clone(p.repairs or {})
+        p.skipAges={}
+        for _,v in ipairs(entry.skips or {}) do p.skipAges[v.wave]=v.age end
+        focus=math.clamp(focus or maxWave,1,maxWave)
+        local variant=(iteration or 0)%4
+        for wi=math.max(0,focus-2),math.min(maxWave,focus+1) do
+            local patch=table.clone(settings(entry.policy,wi))
+            patch.from=wi patch.to=wi patch.repairs=nil patch.skipAges=nil
+            patch.speedPlacement=true patch.groupPlacement=variant~=1
+            patch.speedWeight=({2,4,6,3})[variant+1]
+            patch.priceExponent=({0.15,0.35,0,0.25})[variant+1]
+            patch.reserve=({0,2,4,0})[variant+1]
+            patch.capitalHorizon=({25,40,55,35})[variant+1]
+            patch.deadlineMode=true patch.emergencySpend=true
+            patch.batchUpgrades=true patch.commitChain=variant~=3
+            patch.fast=true patch.earlySkip=false patch.skipDelay=0 patch.skipResidual=1
+            patch.branchPick=nil patch.branchStart=nil
+            p.repairs[#p.repairs+1]=patch
+            p.skipAges[wi]=nil
+        end
+        local v=simulate(state,idx,p,false,nil,nil,nil,false)
+        if not v or not v.complete or v.lives<speedFloor-0.01 or math.abs(v.ledgerError)>0.01 then return nil end
+        if state.cancel() then return nil end
+        local skips={}
+        for w,age in pairs(v.skips) do skips[#skips+1]={wave=w,age=age} end
+        p.skipAges=nil
+        local trial={schema=3,mapKey=entry.mapKey,time=v.time+1,moves=v.moves,policy=p,skips=skips}
+        local verified=x.verifyCached(state,trial)
+        if verified then verified.model="v9_evolution" verified.evolutionFocus=focus verified.evolutionVariant=variant end
+        return verified
+    end
+
     function x.search(s)
         local began=os.clock()
         local idx,short
