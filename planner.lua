@@ -315,7 +315,7 @@ function m.new(c)
         -- Different upgrade paths often share range and activation delay.
         -- Reuse exact geometry within this immutable threat snapshot only.
         local start=math.max(0.5,delay or 0)
-        local dk=string.format("%.17g",start)
+        local dk=string.format("%.17g:%s",start,tostring(terminal==true))
         local samples=sampleCache[ts]
         if not samples then samples={} sampleCache[ts]=samples end
         local points=samples[dk]
@@ -324,7 +324,7 @@ function m.new(c)
             for i=1,math.min(8,#ts) do
                 local q=ts[i]
                 local list={}
-                for t=start,math.min(75,q.eta),1 do
+                for t=start,math.min(terminal and 30 or 75,q.eta),1 do
                     workSlice()
                     list[#list+1]=c.physics.at(q.r,q.d+q.speed*t)
                 end
@@ -352,7 +352,7 @@ function m.new(c)
                         if (point-pos).Magnitude<=st.range and los(pos,point) then
                             -- Terminal investments should pay off soon, while retaining
                             -- some value for forward coverage if no nearby site exists.
-                            time+=terminal and 1/(1+(start+n-1)/12)^2 or 1
+                            time+=terminal and 1/(1+(start+n-1)/6)^2 or 1
                         end
                     end
                     durations[i]=time
@@ -765,6 +765,7 @@ function m.new(c)
         if best and rank>0 then return pack(best) end
     end
 
+    local localSites,localSitesAt,localSitesWave
     local function finalInvestment(s,ts)
         if #ts==0 or s.cash<minInvestment then return end
         local best
@@ -815,7 +816,7 @@ function m.new(c)
             for i=1,math.min(4,#ts) do
                 local q=ts[i]
                 local points={}
-                for sec=0,math.min(75,q.eta),3 do points[#points+1]=c.physics.at(q.r,q.d+q.speed*sec) end
+                for sec=0,math.min(30,q.eta),2 do points[#points+1]=c.physics.at(q.r,q.d+q.speed*sec) end
                 samples[#samples+1]={q=q,points=points}
             end
             local function add(pos)
@@ -826,13 +827,21 @@ function m.new(c)
                 local rough=0
                 for _,g in ipairs(samples) do
                     for n,point in ipairs(g.points) do
-                        if (point-pos).Magnitude<=maxRange then rough+=1/(1+(n-1)*3/12)^2 end
+                        if (point-pos).Magnitude<=maxRange then rough+=1/(1+(n-1)*2/6)^2 end
                     end
                 end
                 if rough>0 then short[#short+1]={pos=pos,rank=rough} end
             end
+            -- Local and preflight positions compete on the same shortlist.
+            if not localSites or localSitesWave~=s.wave or s.time-localSitesAt>=2 then
+                local nearby={}
+                for _,q in ipairs(ts) do if q.e.boss then nearby[#nearby+1]=q break end end
+                if ts[1] and ts[1]~=nearby[1] then nearby[#nearby+1]=ts[1] end
+                localSites=near(s,nearby)
+                localSitesAt=s.time localSitesWave=s.wave
+            end
+            for _,p in ipairs(localSites) do add(p) end
             for _,v in ipairs(spots) do add(v.pos) end
-            -- Reuse the preflight grid first; add legal forward placements when its coverage is exhausted.
             table.sort(short,function(a,b) return a.rank>b.rank end)
             local tested=0
             local function assess(list)
@@ -1049,7 +1058,7 @@ function m.new(c)
         local preparedDue=plannedDue and lastPreparedWave~=s.wave
         if preparedDue and job and job.s.wave==s.wave and (job.kind=="spend" or job.kind=="skip" and job.s.waveAge+3.5*(job.s.speed or 1)<plannedSkip) then job.cancelled=true end
         local skipKey=string.format("%d:%d:%d:%d:%d",s.wave,s.towerCount,levels,math.floor(s.lives/10),math.floor(s.cash/500))
-        local skipChanged=preparedDue or skipKey~=lastSkipKey or s.time-lastSkip>=2
+        local skipChanged=preparedDue or skipKey~=lastSkipKey or s.time-lastSkip>=0.8
         -- A prepared time is a candidate, not a prohibition on earlier votes.
         local dueSkip=s.wave>=1 and s.wave<#c.economy.config.Waves and w and s.waveAge and c.executor.canSkip(s) and s.timerRemaining and s.timerRemaining>3.5*(s.speed or 1)+1
             and s.waveAge+3.5*(s.speed or 1)>=w.last+0.25
@@ -1087,7 +1096,7 @@ function m.new(c)
                     end
                     return {action=action,baseline=b,goal=goal,sold=sold,targets=targetActions}
                 end)
-            elseif dueSkip and not urgent and not queued and skipChanged and (preparedDue or s.time-lastSkip>=1.5) and (not a or plannedDue) then
+            elseif dueSkip and not urgent and not queued and skipChanged and (preparedDue or s.time-lastSkip>=0.8) and (not a or plannedDue or s.wave>=13) then
                 lastSkip=s.time lastSkipKey=skipKey
                 if plannedDue then lastPreparedWave=s.wave end
                 local snap=table.clone(s)
